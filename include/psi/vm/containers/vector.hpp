@@ -68,7 +68,7 @@ PSI_WARNING_MSVC_DISABLE( 5030 ) // unrecognized attribute
 
 namespace detail
 {
-    // throw_out_of_range declared in abi.hpp, defined in vm_vector.cpp
+    // throw_out_of_range declared in abi.hpp, defined in src/containers/errors.cpp
 
     template <bool support_incomplete_types, typename value_type>
     struct vector_value_types

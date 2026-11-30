@@ -191,6 +191,38 @@ CPMAddPackage("gh:psiha/vm@master")
 target_link_libraries(your_target PRIVATE psi::vm)
 ```
 
+There are two library targets:
+
+| Target | Contents |
+|--------|----------|
+| `psi::vm` | The whole library. It links `psi::vm_containers`. |
+| `psi::vm_containers` | The containers that do not map memory (`vector`, `heap_vector`, `fc_vector`, `small_vector`, `strided_vector`, the flat maps and sets, ...), their allocators and their error functions. `vm_vector`, `mmap_threshold_vector` and `b_plus_tree` are built on memory mapping and need `psi::vm`. |
+
+### Containers only
+
+A project that needs only the containers asks for a containers only configure:
+
+```cmake
+CPMAddPackage(URI "gh:psiha/vm#master" OPTIONS "PSI_VM_CONTAINERS_ONLY ON")
+target_link_libraries(your_target PRIVATE psi::vm_containers)
+```
+
+A build tree contains psi.vm only once, so the choice holds for the whole project: do not turn the option on if any part of the project needs `psi::vm`.
+
+Such a configure:
+
+- downloads only `psiha/build`, `psiha/config_ex`, `psiha/std_fix` and eight Boost libraries (`assert`, `config`, `container`, `integer`, `move`, `sort`, `static_assert`, `type_traits`), and uses only their headers;
+- compiles one source file, `src/containers/errors.cpp`;
+- sets no compiler or linker flag, global definition or standard library, so Clang on Linux keeps whichever standard library the project uses. The target itself asks for C++23.
+
+The target also defines the allocation overcommit policy macros, unless the project uses the build options of `psiha/build`, which define them already. Set `PSI_MALLOC_OVERCOMMIT_POLICY` (`Disabled`, `Partial` or `Full`) before adding psi.vm to choose a policy other than the platform's default.
+
+Some headers need a library that this configure does not provide. The project has to supply it:
+
+- `allocators/dlmalloc.hpp` needs the compiled Boost.Container library;
+- the mimalloc, jemalloc and tcmalloc allocators need their allocator's library. For mimalloc to become the default allocator of `heap_vector`, define the `mimalloc-static` target and set `PSI_VM_MIMALLOC` before adding psi.vm;
+- `sort_keys_radix.hpp` offers Boost.Sort's radix sort only when Boost.Range and its dependencies are also on the include path, which `psi::vm` provides.
+
 ---
 
 ## Project structure
@@ -244,7 +276,7 @@ psi_vm_gdb.py               GDB Python pretty-printers
 
 ## Dependencies
 
-Fetched automatically at configure time via CPM.cmake:
+Fetched automatically at configure time via CPM.cmake (a [containers only](#containers-only) configure fetches a subset):
 
 | Dependency | Version | Purpose |
 |-----------|---------|---------|
