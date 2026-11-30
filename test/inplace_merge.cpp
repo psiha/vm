@@ -7,7 +7,9 @@
 /// cover every path of the merge: run length ratios on both sides of each
 /// loop's threshold, scratch storage from none to more than both runs, a key
 /// too large for the stack buffer (so no scratch storage at all), and key
-/// patterns from random to all equal.
+/// patterns from random to all equal. The block merge (both runs much longer
+/// than the scratch storage) is also called directly with small scratch
+/// storage, which reaches each of its paths with short runs.
 ////////////////////////////////////////////////////////////////////////////////
 
 #include <psi/vm/inplace_merge.hpp>
@@ -118,7 +120,10 @@ namespace
         return keys;
     }
 
-    template <typename T, comparator_erasure Erasure>
+    // The merge through the public interface, or (direct) the merge behind it
+    // with exactly the given scratch storage, without the stack buffer that
+    // replaces small scratch storage.
+    template <typename T, comparator_erasure Erasure, bool direct = false>
     void check_merge( std::vector<std::uint32_t> const & keys, std::size_t const leftSize, std::size_t const bufferSize )
     {
         std::vector<T> values;
@@ -134,7 +139,12 @@ namespace
 
         std::allocator<T> allocator;
         T * const buffer{ bufferSize ? allocator.allocate( bufferSize ) : nullptr };
-        vm::inplace_merge<Erasure>( values.begin(), values.begin() + static_cast<std::ptrdiff_t>( leftSize ), values.end(), key_less{}, buffer, bufferSize );
+        if constexpr ( direct ) {
+            key_less comp;
+            detail::stable_merge::merge( values.data(), values.data() + leftSize, values.data() + values.size(), comp, buffer, bufferSize );
+        } else {
+            vm::inplace_merge<Erasure>( values.begin(), values.begin() + static_cast<std::ptrdiff_t>( leftSize ), values.end(), key_less{}, buffer, bufferSize );
+        }
         if ( buffer )
             allocator.deallocate( buffer, bufferSize );
 
@@ -156,6 +166,9 @@ namespace
         {     2,     2 }, {     3,    50 }, {    50,     3 }, {   100,   100 }, {   200,   100 }, {   100,   200 },
         {   300,   100 }, {   100,   300 }, {  1500,   100 }, {  1600,   100 }, {   100,  1600 }, {  1000,  1000 },
         {  5000,   997 }, {  3000,     7 }, {     7,  3000 }, { 20000,    40 }, {    40, 20000 }, { 12000,  4000 },
+        // Both runs longer than four times the stack buffer of keys up to 8
+        // bytes, or of 16 bytes: the block merge.
+        { 50000, 20000 }, { 20000, 50000 }, { 40000, 40000 }, { 70000,  9000 },
     };
 
     // No scratch storage, one element, a little, about the square root of the
@@ -197,6 +210,49 @@ TEST( inplace_merge, non_trivially_copyable_keys )
 {
     check_all<tracked_key>( 100'000 );
     EXPECT_EQ( tracked_key::live, 0 );
+}
+
+// The block merge with small scratch storage, called directly so that the
+// stack buffer does not replace the scratch storage. The run lengths cover
+// left runs shorter and longer than the right run, both irregular end blocks
+// present and absent, and a left run of more blocks than the block merge
+// tracks with 16 elements of scratch storage (which splits the merge first).
+template <typename T>
+void check_block_merge()
+{
+    std::mt19937 rng{ 5 };
+    constexpr std::pair<std::size_t, std::size_t> sizes[]{ { 64, 64 }, { 100, 300 }, { 300, 100 }, { 1000, 1000 }, { 1024, 512 }, { 2000, 64 }, { 64, 2000 }, { 5000, 4000 }, { 40000, 3000 }, { 70000, 2000 } };
+    for ( auto const shape : { pattern::random, pattern::few_keys, pattern::all_equal, pattern::right_after_left, pattern::right_before_left, pattern::clustered, pattern::alternating } )
+        for ( auto const [ leftSize, rightSize ] : sizes )
+            for ( std::size_t const bufferSize : { std::size_t{ 16 }, std::size_t{ 17 }, std::size_t{ 32 } } )
+                check_merge<T, comparator_erasure::never, true>( make_keys( shape, leftSize, rightSize, rng ), leftSize, bufferSize );
+}
+
+TEST( inplace_merge, block_merge_small_keys     ) { check_block_merge<small_key    >(); }
+TEST( inplace_merge, block_merge_move_only_keys ) { check_block_merge<move_only_key>(); }
+TEST( inplace_merge, block_merge_non_trivially_copyable_keys )
+{
+    check_block_merge<tracked_key>();
+    EXPECT_EQ( tracked_key::live, 0 );
+}
+
+// Random block merges with every density of equal keys, from all keys equal
+// to all keys distinct.
+TEST( inplace_merge, block_merge_random_differential )
+{
+    std::mt19937 rng{ 13 };
+    for ( int round{ 0 }; round < 2000; ++round ) {
+        std::size_t const total     { std::uniform_int_distribution<std::size_t>{ 0, round < 1900 ? 3'000u : 60'000u }( rng ) };
+        std::size_t const leftSize  { std::uniform_int_distribution<std::size_t>{ 0, total }( rng ) };
+        std::size_t const bufferSize{ std::uniform_int_distribution<std::size_t>{ 0, 64 }( rng ) };
+        std::uint32_t const distinct{ 1u << std::uniform_int_distribution<int>{ 0, 20 }( rng ) };
+        std::vector<std::uint32_t> keys( total );
+        for ( auto & key : keys )
+            key = std::uniform_int_distribution<std::uint32_t>{ 0, distinct - 1 }( rng );
+        std::sort( keys.begin(), keys.begin() + static_cast<std::ptrdiff_t>( leftSize ) );
+        std::sort( keys.begin() + static_cast<std::ptrdiff_t>( leftSize ), keys.end() );
+        check_merge<small_key, comparator_erasure::never, true>( keys, leftSize, bufferSize );
+    }
 }
 
 // Larger random merges than the path tests, against std::merge.
