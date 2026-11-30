@@ -146,7 +146,7 @@ public:
     using       size_type = sz_t;
     using difference_type = std::make_signed_t<size_type>;
 
-    using version = boost::container::dtl::version_type<allocator, 2>;
+    using version = version_2_tag<allocator>;
 
 #if 0 // not supported
     using void_multiallocation_chain = boost::container::dtl::basic_multiallocation_chain<void *>;

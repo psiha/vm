@@ -10,7 +10,7 @@
 /// and optionally try_expand. Methods can be static (stateless allocators)
 /// or non-static (stateful allocators). This base provides:
 ///   - Shared typedefs (value_type, pointer, size_type, ...)
-///   - version_type meta-function (boost::container V2 tag)
+///   - version_type meta-function (the N2045 V2 tag)
 ///   - allocation_command (both Boost.Container and pure-N2045 signatures)
 ///   - allocate_one / deallocate_one (single-node allocation)
 ///   - max_size
@@ -36,7 +36,6 @@
 
 #include <boost/assert.hpp>
 #include <boost/container/detail/allocation_type.hpp>
-#include <boost/container/detail/version_type.hpp>
 
 #include <cstdint>
 #include <limits>
@@ -120,6 +119,16 @@ concept has_try_shrink_in_place = requires( A a, typename A::pointer p, typename
     { a.try_shrink_in_place( p, sz, sz ) } -> std::same_as<bool>;
 };
 
+// The tag that an allocator with the N2045 "Version 2" interface declares as its
+// member `version`. Boost.Container reads Allocator::version::value to decide
+// which interface to call. psi.vm defines the tag itself because the header of
+// boost::container::dtl::version_type includes Boost.Move and Boost.Intrusive.
+template <typename Allocator>
+struct version_2_tag : std::integral_constant<unsigned, 2>
+{
+    using type = Allocator;
+};
+
 ////////////////////////////////////////////////////////////////////////////////
 /// \class allocator_base
 ///
@@ -156,10 +165,10 @@ struct allocator_base
 
     using allocation_commands = std::uint8_t;
 
-    // Boost.Container V2 version tag. Concrete allocators should define:
+    // The V2 version tag. Concrete allocators should define:
     //   using version = version_type<my_allocator>;
     template <typename Derived>
-    using version_type = boost::container::dtl::version_type<Derived, 2>;
+    using version_type = version_2_tag<Derived>;
 
     // --- max_size ---
     [[ gnu::const ]] static constexpr size_type max_size() noexcept

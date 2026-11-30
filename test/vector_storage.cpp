@@ -12,6 +12,7 @@
 #include <psi/vm/containers/heap_vector.hpp>
 #include <psi/vm/containers/fc_vector.hpp>
 #include <psi/vm/containers/vm_vector.hpp>
+#include <psi/vm/containers/allocator.hpp>
 #include <psi/vm/allocators/crt.hpp>
 #if PSI_VM_HAS_DLMALLOC
 #include <psi/vm/allocators/dlmalloc.hpp>
@@ -23,6 +24,7 @@
 #include <psi/vm/allocators/mi_heap.hpp>
 #endif
 
+#include <boost/container/detail/version_type.hpp> // how Boost.Container reads Allocator::version
 #include <gtest/gtest.h>
 
 #include <limits>
@@ -368,6 +370,22 @@ static_assert(  std::is_copy_constructible_v<fc_vector<int, 16>> );
 
 // CRT allocator: no try_expand support on any platform
 static_assert( !crt_allocator<int>::try_expand_supports_null );
+
+// Boost.Container recognises psi.vm's own version tag: it treats the allocators
+// as version 2 allocators, and an allocator without a tag as version 1.
+static_assert(  boost::container::dtl::version<std::allocator<int>>::value == 1 );
+static_assert(  boost::container::dtl::version<crt_allocator <int>>::value == 2 );
+static_assert(  boost::container::dtl::is_version<crt_allocator<int>, 2>::value );
+static_assert(  std::is_same_v<crt_allocator<int>::version::type, crt_allocator<int>> );
+static_assert(  boost::container::dtl::version<allocator     <int>>::value == 2 );
+#if PSI_VM_HAS_DLMALLOC
+static_assert(  boost::container::dtl::version<dlmalloc_allocator<int>>::value == 2 );
+#endif
+#if PSI_VM_HAS_MIMALLOC
+static_assert(  boost::container::dtl::version<mimalloc_allocator      <int>>::value == 2 );
+static_assert(  boost::container::dtl::version<mi_heap_allocator       <int>>::value == 2 );
+static_assert(  boost::container::dtl::version<mi_scoped_heap_allocator<int>>::value == 2 );
+#endif
 
 #if PSI_VM_HAS_DLMALLOC
 static_assert( has_try_expand<dlmalloc_allocator<int>> );
