@@ -47,11 +47,11 @@ if ( PSI_VM_MODULE )
 
         file( GLOB_RECURSE psi_vm_module_headers RELATIVE "${CMAKE_CURRENT_LIST_DIR}/include" "${CMAKE_CURRENT_LIST_DIR}/include/*.hpp" )
         # Optional allocator-backend adapters each require their own external library
-        # (jemalloc/tcmalloc/mimalloc) present only when that specific backend is enabled - a
+        # (dlmalloc/jemalloc/tcmalloc/mimalloc) present only when that specific backend is enabled - a
         # condition the module purview, built once regardless of backend choice, cannot express.
         # A consumer wanting one of these still includes it directly after importing psi.vm,
         # same as today.
-        list( FILTER psi_vm_module_headers EXCLUDE REGEX "allocators/(jemalloc|tcmalloc|mimalloc|mi_heap|mi_scoped_heap)\\.hpp$" )
+        list( FILTER psi_vm_module_headers EXCLUDE REGEX "allocators/(dlmalloc|jemalloc|tcmalloc|mimalloc|mi_heap|mi_scoped_heap)\\.hpp$" )
         # Platform-flavoured headers exist on every platform's checkout but only build on their own
         # (vm.cmake applies the identical exclusion to its own .cpp sources via excluded_impl) - the
         # purview, generated once per configure, needs the same split.
@@ -131,10 +131,11 @@ export extern \"C++\"
             "${config_ex_SOURCE_DIR}/include"
             "${err_SOURCE_DIR}/include"
             "${std_fix_SOURCE_DIR}/include"
+            "${sort_SOURCE_DIR}/include" # sort.hpp
         )
         target_link_libraries( psi_vm_module PUBLIC
-            Boost::container Boost::core Boost::assert Boost::integer
-            Boost::move Boost::preprocessor Boost::stl_interfaces Boost::winapi Boost::utility
+            Boost::core Boost::assert Boost::integer
+            Boost::preprocessor Boost::stl_interfaces Boost::winapi Boost::utility
         )
         target_compile_options( psi_vm_module PRIVATE
             $<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/clang:-std=gnu++2c /clang:-Wno-include-angled-in-module-purview /clang:-Wno-reserved-module-identifier>
@@ -240,10 +241,11 @@ export extern \"C++\"
                 "${config_ex_SOURCE_DIR}/include"
                 "${err_SOURCE_DIR}/include"
                 "${std_fix_SOURCE_DIR}/include"
+                "${sort_SOURCE_DIR}/include" # sort.hpp
             )
             target_link_libraries( ${target_name} PUBLIC
-                Boost::container Boost::core Boost::assert Boost::integer
-                Boost::move Boost::preprocessor Boost::stl_interfaces Boost::winapi Boost::utility
+                Boost::core Boost::assert Boost::integer
+                Boost::preprocessor Boost::stl_interfaces Boost::winapi Boost::utility
             )
             target_compile_options( ${target_name} PRIVATE
                 $<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/clang:-std=gnu++2c /clang:-Wno-include-angled-in-module-purview /clang:-Wno-reserved-module-identifier>
@@ -286,7 +288,7 @@ export extern \"C++\"
         if ( NOT _psi_vm_allocators_headers )
             message( FATAL_ERROR "psi.vm.allocators: no headers found under include/psi/vm/allocators - wrong path?" )
         endif()
-        list( FILTER _psi_vm_allocators_headers EXCLUDE REGEX "allocators/(jemalloc|tcmalloc|mimalloc|mi_heap|mi_scoped_heap)\\.hpp$" )
+        list( FILTER _psi_vm_allocators_headers EXCLUDE REGEX "allocators/(dlmalloc|jemalloc|tcmalloc|mimalloc|mi_heap|mi_scoped_heap)\\.hpp$" )
         psi_vm_add_submodule( allocators ${_psi_vm_allocators_headers} )
     endif()
 endif()

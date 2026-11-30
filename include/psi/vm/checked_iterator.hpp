@@ -17,6 +17,10 @@
 //------------------------------------------------------------------------------
 #pragma once
 
+// <version> comes first: std_fix tests a feature macro after including only
+// <iterator>, where libstdc++ does not define it, and then declares a class that
+// libstdc++ already has.
+#include <version>
 #include <std_fix/const_iterator.hpp>
 
 #include <iterator>

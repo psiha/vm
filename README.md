@@ -76,9 +76,11 @@ All heap-based storage uses allocators derived from the `allocator_base<Derived,
 | `crt_allocator` | `malloc`/`realloc` | MSVC `_expand` | Default on Linux (glibc). MSVC `_expand` enables in-place growth & shrink |
 | `mimalloc_allocator` | [mimalloc](https://github.com/microsoft/mimalloc) | `mi_expand` | Default on Windows & macOS. Best overall throughput |
 | `mi_scoped_heap_allocator` | mimalloc scoped heap | `mi_expand` | Routes through a thread-local `mi_heap_scope` RAII guard for pooled allocation. All allocations freed atomically on scope exit, or transferred to default heap via `release()` |
-| `dlmalloc_allocator` | Boost.Container alloc_lib | `boost_cont_grow` | Good in-place growth, guaranteed in-place shrink |
+| `dlmalloc_allocator` | dlmalloc from the Boost.Container library | `boost_cont_grow` | Optional (CMake: `PSI_VM_DLMALLOC`). Good in-place growth, guaranteed in-place shrink |
 | `jemalloc_allocator` | [jemalloc](https://github.com/jemalloc/jemalloc) | `je_xallocx` | Optional |
 | `tcmalloc_allocator` | [tcmalloc](https://github.com/google/tcmalloc) | `tc_realloc` | Optional |
+
+Boost.Container's `vector`, `flat_set`, `flat_map`, `deque` and `devector` accept these allocators too. Its `vector`, and so its flat containers, use `allocation_command` with them, because psi.vm's command flags (`allocation_flags`) have the values and the type of Boost.Container's. The `shrink_to_fit` of its `vector` releases memory only with an allocator that can shrink a block in place, because it must not move the block. Boost.Container's node based containers, `basic_string`, `stable_vector` and `small_vector` do not compile with these allocators.
 
 `heap_storage<T, sz_t, Allocator>` takes an allocator either typed for `T` (it then counts elements) or typed for `std::byte` (it then counts bytes, like the default allocator: one allocator type serves every element type, `T` may be incomplete, and a stateful allocator's state is kept per storage). Every call that names a block's current size passes the capacity the storage caches for it, and `size( p, requested )` also gets the capacity the storage just asked for, which an allocator may use to bound its answer. The static `allocate_external` / `deallocate_external` exist only for stateless allocators.
 
@@ -112,7 +114,7 @@ A complete, compact [C++23 `std::flat_map`/`std::flat_set`](https://wg21.link/P0
 
 Highlights:
 - Inheritance-based deduplication — deducing-this based CRTP with maximum binary-level not just source-level code sharing and reuse
-- When available, will use adaptive merge and pdq sort (including branchless variant) from the Boost libraries
+- Uses pdq sort (including the branchless variant) from Boost.Sort and its own stable merge, which allocates nothing and uses the spare capacity of the container as scratch storage
 - Avoids the 'double not-less-than _and_ not-greater-than comparison' idiom to perform simple equivalence comparisons (using direct equality comparisons when safe to do so)
 - Optimized bulk insert: append + sort tail + adaptive merge + dedup
 - Optimizations at the micro/ABI level
@@ -191,6 +193,38 @@ CPMAddPackage("gh:psiha/vm@master")
 target_link_libraries(your_target PRIVATE psi::vm)
 ```
 
+There are two library targets:
+
+| Target | Contents |
+|--------|----------|
+| `psi::vm` | The whole library. It links `psi::vm_containers`. |
+| `psi::vm_containers` | The containers that do not map memory (`vector`, `heap_vector`, `fc_vector`, `small_vector`, `strided_vector`, the flat maps and sets, ...), their allocators and their error functions. `vm_vector`, `mmap_threshold_vector` and `b_plus_tree` are built on memory mapping and need `psi::vm`. |
+
+### Containers only
+
+A project that needs only the containers asks for a containers only configure:
+
+```cmake
+CPMAddPackage(URI "gh:psiha/vm#master" OPTIONS "PSI_VM_CONTAINERS_ONLY ON")
+target_link_libraries(your_target PRIVATE psi::vm_containers)
+```
+
+A build tree contains psi.vm only once, so the choice holds for the whole project: do not turn the option on if any part of the project needs `psi::vm`.
+
+Such a configure:
+
+- downloads only `psiha/build`, `psiha/config_ex`, `psiha/std_fix` and six Boost libraries (`assert`, `config`, `integer`, `sort`, `static_assert`, `type_traits`), and uses only their headers;
+- compiles one source file, `src/containers/errors.cpp`;
+- sets no compiler or linker flag, global definition or standard library, so Clang on Linux keeps whichever standard library the project uses. The target itself asks for C++23.
+
+The target also defines the allocation overcommit policy macros, unless the project uses the build options of `psiha/build`, which define them already. Set `PSI_MALLOC_OVERCOMMIT_POLICY` (`Disabled`, `Partial` or `Full`) before adding psi.vm to choose a policy other than the platform's default.
+
+Some headers need a library that this configure does not provide. The project has to supply it:
+
+- `allocators/dlmalloc.hpp` needs the compiled Boost.Container library. A project that defines the `Boost::container` target and sets `PSI_VM_DLMALLOC` before adding psi.vm gets it linked;
+- the mimalloc, jemalloc and tcmalloc allocators need their allocator's library. For mimalloc to become the default allocator of `heap_vector`, define the `mimalloc-static` target and set `PSI_VM_MIMALLOC` before adding psi.vm;
+- `sort_keys_radix.hpp` offers Boost.Sort's radix sort only when Boost.Range and its dependencies are also on the include path, which `psi::vm` provides.
+
 ---
 
 ## Project structure
@@ -202,7 +236,7 @@ include/psi/vm/
 │   ├── crt.hpp             CRT malloc/realloc allocator
 │   ├── mimalloc.hpp        Microsoft mimalloc allocator
 │   ├── mi_scoped_heap.hpp  Scoped-heap allocator (pooled allocation with bulk free)
-│   ├── dlmalloc.hpp        Boost.Container dlmalloc allocator
+│   ├── dlmalloc.hpp        dlmalloc allocator
 │   ├── jemalloc.hpp        jemalloc allocator
 │   └── tcmalloc.hpp        Google tcmalloc allocator
 ├── containers/
@@ -244,11 +278,12 @@ psi_vm_gdb.py               GDB Python pretty-printers
 
 ## Dependencies
 
-Fetched automatically at configure time via CPM.cmake:
+Fetched automatically at configure time via CPM.cmake (a [containers only](#containers-only) configure fetches a subset):
 
 | Dependency | Version | Purpose |
 |-----------|---------|---------|
-| [Boost](https://www.boost.org/) | 1.90.0 | `container`, `core`, `assert`, `integer`, `move`, `stl_interfaces` |
+| [Boost](https://www.boost.org/) | 1.90.0 | `core`, `assert`, `integer`, `sort`, `stl_interfaces` |
+| [Boost.Container](https://github.com/boostorg/container), with Intrusive and Move | 1.90.0 | Tests, and the dlmalloc allocator backend (OFF by default, CMake: `PSI_VM_DLMALLOC`) |
 | [psiha/config_ex](https://github.com/psiha/config_ex) | master | Configuration utilities |
 | [psiha/std_fix](https://github.com/psiha/std_fix) | master | C++ standard library fixes/extensions |
 | [psiha/err](https://github.com/psiha/err) | master | Error handling |

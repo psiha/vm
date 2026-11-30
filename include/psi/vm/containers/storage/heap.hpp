@@ -492,11 +492,11 @@ public:
         }
         else
         {
-            namespace bc = boost::container;
+            namespace af = allocation_flags;
             auto recv_size{ target_capacity };
             auto reuse    { p_array_ };
             auto const result{ alloc().allocation_command(
-                bc::expand_fwd | bc::nothrow_allocation,
+                af::expand_fwd | af::nothrow_allocation,
                 target_capacity, recv_size, reuse
             ) };
             if ( result )

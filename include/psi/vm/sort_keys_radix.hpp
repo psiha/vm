@@ -27,7 +27,8 @@
 
 #include <psi/build/disable_warnings.hpp>
 
-#if __has_include( <boost/sort/spreadsort/integer_sort.hpp> )
+// spreadsort's headers use Boost.Range, which is not part of Boost.Sort
+#if __has_include( <boost/sort/spreadsort/integer_sort.hpp> ) && __has_include( <boost/range/begin.hpp> )
 #include <boost/sort/spreadsort/integer_sort.hpp>
 #define PSI_VM_HAS_INTEGER_SORT 1
 #else

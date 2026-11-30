@@ -68,7 +68,7 @@ PSI_WARNING_MSVC_DISABLE( 5030 ) // unrecognized attribute
 
 namespace detail
 {
-    // throw_out_of_range declared in abi.hpp, defined in vm_vector.cpp
+    // throw_out_of_range declared in abi.hpp, defined in src/containers/errors.cpp
 
     template <bool support_incomplete_types, typename value_type>
     struct vector_value_types
@@ -1097,7 +1097,7 @@ public:
     //! <b>Throws</b>: If memory allocation throws, T's constructor from a
     //!   dereferenced InpIt throws or T's copy/move constructor/assignment throws.
     //!
-    //! <b>Complexity</b>: Linear to boost::container::iterator_distance [first, last).
+    //! <b>Complexity</b>: Linear in the distance from first to last.
     template <std::input_iterator InIt>
     iterator insert( const_iterator const position, InIt const first, InIt const last )
     {

@@ -73,7 +73,7 @@ public:
     {
 #   ifdef __AVX512F__
         256
-#   elif defined( __AVX__ ) || defined( __aarch64__ /*LDP&STP*/ )
+#   elif defined( __AVX__ ) || defined( __aarch64__ ) // aarch64: LDP & STP
         128
 #   else
          64

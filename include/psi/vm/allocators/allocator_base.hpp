@@ -10,8 +10,9 @@
 /// and optionally try_expand. Methods can be static (stateless allocators)
 /// or non-static (stateful allocators). This base provides:
 ///   - Shared typedefs (value_type, pointer, size_type, ...)
-///   - version_type meta-function (boost::container V2 tag)
-///   - allocation_command (both Boost.Container and pure-N2045 signatures)
+///   - version_type meta-function (the N2045 V2 tag)
+///   - allocation_command (the signature that Boost.Container's containers call
+///     and the one of the N2045 paper), with its flags (allocation_flags)
 ///   - allocate_one / deallocate_one (single-node allocation)
 ///   - max_size
 ///   - resize (generic grow_to / shrink_to dispatcher)
@@ -35,8 +36,6 @@
 #include <psi/build/attributes.hpp>
 
 #include <boost/assert.hpp>
-#include <boost/container/detail/allocation_type.hpp>
-#include <boost/container/detail/version_type.hpp>
 
 #include <cstdint>
 #include <limits>
@@ -47,6 +46,24 @@
 namespace psi::vm
 {
 //------------------------------------------------------------------------------
+
+// The command flags of allocation_command. They have the values and the type of
+// Boost.Container's flags (boost::container::allocation_type), so
+// Boost.Container's containers can drive psi.vm's allocators. They are in their
+// own namespace so that a program which imports both psi::vm and
+// boost::container gets no ambiguous flag names.
+namespace allocation_flags
+{
+    using type = unsigned int;
+
+    inline type constexpr allocate_new       { 0x01 };
+    inline type constexpr expand_fwd         { 0x02 };
+    inline type constexpr expand_bwd         { 0x04 };
+    inline type constexpr shrink_in_place    { 0x08 };
+    inline type constexpr nothrow_allocation { 0x10 };
+    inline type constexpr zero_memory        { 0x20 };
+    inline type constexpr try_shrink_in_place{ 0x40 };
+} // namespace allocation_flags
 
 namespace detail
 {
@@ -68,6 +85,12 @@ namespace detail
         std::unreachable();
     }
 #endif
+
+    // An allocation_command without nothrow_allocation could not expand or
+    // shrink a block in place. No allocation failed (allocate() reports that
+    // itself), so, unlike throw_bad_alloc above, this throws under every
+    // overcommit policy.
+    [[ noreturn ]] PSI_COLD void throw_command_failure();
 
     // Requested size exceeds what the allocator's size_type can express in
     // bytes (see heap_storage::max_size()).
@@ -120,6 +143,15 @@ concept has_try_shrink_in_place = requires( A a, typename A::pointer p, typename
     { a.try_shrink_in_place( p, sz, sz ) } -> std::same_as<bool>;
 };
 
+// The tag that an allocator with the N2045 "Version 2" interface declares as its
+// member `version`. Boost.Container's containers read Allocator::version::value
+// to decide which interface to call.
+template <typename Allocator>
+struct version_2_tag : std::integral_constant<unsigned, 2>
+{
+    using type = Allocator;
+};
+
 ////////////////////////////////////////////////////////////////////////////////
 /// \class allocator_base
 ///
@@ -154,12 +186,12 @@ struct allocator_base
     using       size_type = sz_t;
     using difference_type = std::make_signed_t<size_type>;
 
-    using allocation_commands = std::uint8_t;
+    using allocation_commands = allocation_flags::type;
 
-    // Boost.Container V2 version tag. Concrete allocators should define:
+    // The V2 version tag. Concrete allocators should define:
     //   using version = version_type<my_allocator>;
     template <typename Derived>
-    using version_type = boost::container::dtl::version_type<Derived, 2>;
+    using version_type = version_2_tag<Derived>;
 
     // --- max_size ---
     [[ gnu::const ]] static constexpr size_type max_size() noexcept
@@ -194,18 +226,23 @@ struct allocator_base
     }
 
     // -------------------------------------------------------------------
-    // allocation_command -- Boost.Container variant (primary)
+    // allocation_command -- the primary signature
     //
-    // This is the interface used by heap_storage::storage_try_expand_capacity
-    // and by boost::container internals.
+    // This is the interface used by sbo_hybrid and heap_storage (to expand a
+    // block in place) and by Boost.Container's containers.
     //
-    //   command:               bitwise OR of boost::container allocation flags
+    //   command:               bitwise OR of allocation_flags
     //   limit_size:            minimum/maximum acceptable size (expand/shrink)
     //   prefer_in_recvd_out:   input = preferred size, output = received size
-    //   reuse:                 input = existing block, output = result pointer
+    //   reuse:                 input  = existing block or nullptr
+    //                          output = the same block if the command expanded
+    //                          or shrunk it (it never moves), nullptr if the
+    //                          command allocated a new block: the caller then
+    //                          moves its elements and deallocates the old one
     //
-    // Returns the (possibly new) pointer on success, nullptr on failure when
-    // nothrow_allocation is set.
+    // Returns the pointer to the resulting block. A command that fails returns
+    // nullptr when nothrow_allocation is set and throws std::bad_alloc
+    // otherwise.
     // -------------------------------------------------------------------
 
     [[ nodiscard ]]
@@ -219,56 +256,67 @@ struct allocator_base
         pointer   &               reuse
     )
     {
-        namespace bc = boost::container;
+        namespace af = allocation_flags;
         using Self = std::remove_reference_t<decltype( self )>;
+        // An allocator may support its in place operations only for blocks of
+        // the default alignment (MSVC's _expand).
+        constexpr bool in_place_ops_usable
+        {
+            !requires { requires Self::in_place_ops_require_default_alignment; } ||
+            ( detail::safe_alignof_v<T> <= detail::guaranteed_alignment )
+        };
 
-        BOOST_ASSERT_MSG( !( command & bc::zero_memory ), "zero_memory not implemented" );
+        BOOST_ASSERT_MSG( !( command & af::zero_memory ), "zero_memory not implemented" );
         BOOST_ASSERT_MSG
         (
-            !!( command & bc::shrink_in_place ) != !!( command & ( bc::allocate_new | bc::expand_fwd | bc::expand_bwd ) ),
+            !!( command & af::shrink_in_place ) != !!( command & ( af::allocate_new | af::expand_fwd | af::expand_bwd ) ),
             "shrink_in_place conflicts with expand/allocate"
         );
 
         auto const preferred_size{ prefer_in_recvd_out_size };
-        auto const current_size  { reuse ? self.size( reuse ) : size_type{ 0 } };
-        bool success{ false };
+        pointer result{ nullptr };
 
         // --- expand_fwd: try in-place expansion (if allocator supports it) ---
-        if ( reuse && ( command & bc::expand_fwd ) )
+        if ( reuse && ( command & af::expand_fwd ) )
         {
-            if constexpr ( has_try_expand<Self> )
+            if constexpr ( has_try_expand<Self> && in_place_ops_usable )
             {
                 if ( self.try_expand( reuse, preferred_size ) )
-                    success = true;
+                    result = reuse;
             }
             // For allocators without try_expand: expand_fwd silently fails,
             // falls through to allocate_new if that flag is also set.
         }
 
         // --- shrink_in_place ---
-        if ( !success && reuse && ( command & ( bc::shrink_in_place | bc::try_shrink_in_place ) ) )
+        if ( !result && reuse && ( command & ( af::shrink_in_place | af::try_shrink_in_place ) ) )
         {
-            BOOST_ASSUME( preferred_size <= current_size );
-            reuse   = self.shrink_to( reuse, current_size, preferred_size );
-            success = true;
+            // Without an in-place shrink the command fails: shrink_to() may
+            // move the block.
+            if constexpr ( has_try_shrink_in_place<Self> && in_place_ops_usable )
+            {
+                auto const current_size{ self.size( reuse ) };
+                BOOST_ASSUME( preferred_size <= current_size );
+                if ( self.try_shrink_in_place( reuse, current_size, preferred_size ) )
+                    result = reuse;
+            }
         }
 
         // --- allocate_new ---
-        if ( !success && ( command & bc::allocate_new ) )
+        if ( !result && ( command & af::allocate_new ) )
         {
-            reuse   = self.allocate( preferred_size );
-            success = true; // allocate() throws on failure
+            result = self.allocate( preferred_size ); // allocate() throws on failure
+            reuse  = nullptr;
         }
 
-        if ( success ) [[ likely ]]
+        if ( result ) [[ likely ]]
         {
-            BOOST_ASSUME( reuse );
-            prefer_in_recvd_out_size = self.size( reuse );
-            return reuse;
+            prefer_in_recvd_out_size = self.size( result );
+            return result;
         }
 
-        if ( !( command & bc::nothrow_allocation ) )
-            detail::throw_bad_alloc();
+        if ( !( command & af::nothrow_allocation ) )
+            detail::throw_command_failure();
 
         return nullptr;
     }

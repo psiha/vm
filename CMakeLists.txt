@@ -1,6 +1,17 @@
 cmake_minimum_required( VERSION 3.27.0 )
 
-project( vm )
+# A consumer that wants only the containers (psi::vm_containers) turns this on,
+# for example through CPMAddPackage's OPTIONS. This file then downloads only the
+# containers' dependencies, uses only their headers, and stops before any global
+# setting. The consumer therefore keeps its own compiler and linker flags,
+# standard library and global definitions.
+option( PSI_VM_CONTAINERS_ONLY "Configure only psi::vm_containers (no memory mapping, no global build settings)" OFF )
+
+set( psi_vm_languages C CXX )
+if ( PSI_VM_CONTAINERS_ONLY )
+    set( psi_vm_languages CXX ) # the containers need no C compiler
+endif()
+project( vm LANGUAGES ${psi_vm_languages} )
 
 ###################
 ## Deps
@@ -15,7 +26,9 @@ file(
 )
 set( CPM_SOURCE_CACHE "${CMAKE_CURRENT_BINARY_DIR}/deps" )
 
-if ( APPLE ) # :wat: GH CI
+# :wat: GH CI. This overwrites a global cache entry, so a containers only
+# configure skips it and leaves the consumer's choice of git alone.
+if ( APPLE AND NOT PSI_VM_CONTAINERS_ONLY )
     set( GIT_EXECUTABLE /usr/bin/git CACHE FILEPATH "Path to git executable" FORCE )
     message( STATUS "Using git: ${GIT_EXECUTABLE}" )
     execute_process( COMMAND ${GIT_EXECUTABLE} --version OUTPUT_VARIABLE GIT_VERSION_OUTPUT )
@@ -28,40 +41,75 @@ include( ${CMAKE_CURRENT_BINARY_DIR}/cmake/get_cpm.cmake )
 # Add packages
 
 set( boost_ver boost-1.90.0 )
-CPMAddPackage( "gh:boostorg/static_assert#${boost_ver}"   ) # Boost::core dependency
+
+# The containers' dependencies. A containers only configure downloads them without
+# adding them as CMake projects.
+set( containers_dependency_mode DOWNLOAD_ONLY ${PSI_VM_CONTAINERS_ONLY} )
+CPMAddPackage( URI "gh:boostorg/static_assert#${boost_ver}" ${containers_dependency_mode} ) # Boost::core and Boost.Integer dependency
+CPMAddPackage( URI "gh:boostorg/config#${boost_ver}"        ${containers_dependency_mode} ) # Boost::core dependency
+CPMAddPackage( URI "gh:boostorg/type_traits#${boost_ver}"   ${containers_dependency_mode} ) # Boost::utility and Boost.Sort dependency
+CPMAddPackage( URI "gh:boostorg/assert#${boost_ver}"        ${containers_dependency_mode} )
+CPMAddPackage( URI "gh:boostorg/integer#${boost_ver}"       ${containers_dependency_mode} )
+
+# Boost.Sort: sort.hpp takes pdqsort and pdqsort_branchless from it, and
+# sort_keys_radix.hpp takes spreadsort from it, whose header reaches into
+# Boost.Range (and through it Boost.MPL and Boost.Iterator). Only their headers
+# are used, and their CMake targets would require the rest of Boost.Range's
+# dependency tree, so they are fetched without being added as projects and only
+# their include directories are published (see target_include_directories below).
+# Of these four libraries the containers need only Boost.Sort:
+# sort_keys_radix.hpp, which also needs the other three, comes with the full
+# library.
+CPMAddPackage( URI "gh:boostorg/sort#${boost_ver}"     DOWNLOAD_ONLY YES )
+
+CPMAddPackage( URI "gh:psiha/config_ex#master" ${containers_dependency_mode} )
+CPMAddPackage( URI "gh:psiha/std_fix#master"   ${containers_dependency_mode} )
+CPMAddPackage( URI "gh:psiha/build#master"     ${containers_dependency_mode} ) # PSI_COLD
+
+# Attaches the containers' dependencies to their target. psi::vm gets them through
+# its link to that target. Headers taken without their package's CMake target are
+# system headers, as the ones such targets publish are.
+function( psi_vm_attach_containers_dependencies )
+    target_include_directories( psi_vm_containers PUBLIC
+        "${build_SOURCE_DIR}/include"
+        "${config_ex_SOURCE_DIR}/include"
+        "${std_fix_SOURCE_DIR}/include" # vm::vector uses it (in a header)
+    )
+    foreach( library IN ITEMS assert config integer sort static_assert type_traits )
+        target_include_directories( psi_vm_containers SYSTEM PUBLIC "${${library}_SOURCE_DIR}/include" )
+    endforeach()
+endfunction()
+
+if ( PSI_VM_CONTAINERS_ONLY )
+    include( vm.cmake )
+    psi_vm_attach_containers_dependencies()
+    return()
+endif()
+
+# Only dlmalloc_allocator needs Boost.Container: it calls the dlmalloc that the
+# compiled Boost.Container library contains.
+option( PSI_VM_DLMALLOC "Enable dlmalloc allocator wrapper (pulls and builds Boost.Container)" OFF )
+if ( PSI_VM_DLMALLOC AND NOT TARGET Boost::container )
+    CPMAddPackage( "gh:boostorg/intrusive#${boost_ver}" ) # Boost::container dependency
+    CPMAddPackage( "gh:boostorg/move#${boost_ver}"      ) # Boost::container dependency
+    CPMAddPackage( "gh:boostorg/container#${boost_ver}" )
+endif()
+
+# The dependencies of the rest of the library
 CPMAddPackage( "gh:boostorg/throw_exception#${boost_ver}" ) # Boost::core dependency
-CPMAddPackage( "gh:boostorg/config#${boost_ver}"          ) # Boost::core dependency
-CPMAddPackage( "gh:boostorg/intrusive#${boost_ver}"       ) # Boost::container dependency
 CPMAddPackage( "gh:boostorg/io#${boost_ver}"              ) # Boost::utility dependency
-CPMAddPackage( "gh:boostorg/type_traits#${boost_ver}"     ) # Boost::utility dependency
 CPMAddPackage( "gh:boostorg/predef#${boost_ver}"          ) # Boost::winapi dependency
-CPMAddPackage( "gh:boostorg/assert#${boost_ver}"          )
-CPMAddPackage( "gh:boostorg/container#${boost_ver}"       ) # used only for comparative benchmarking
 CPMAddPackage( "gh:boostorg/core#${boost_ver}"            )
-CPMAddPackage( "gh:boostorg/integer#${boost_ver}"         )
-CPMAddPackage( "gh:boostorg/move#${boost_ver}"            )
 CPMAddPackage( "gh:boostorg/preprocessor#${boost_ver}"    )
 CPMAddPackage( "gh:boostorg/stl_interfaces#${boost_ver}"  )
 CPMAddPackage( "gh:boostorg/winapi#${boost_ver}"          )
 CPMAddPackage( "gh:boostorg/utility#${boost_ver}"         )
 
-# Boost.Sort: sort.hpp takes pdqsort and pdqsort_branchless from it when its
-# headers are reachable, and falls back to Boost.Move's pdqsort (which has no
-# branchless variant) otherwise; sort_keys_radix.hpp takes spreadsort from it,
-# whose header reaches into Boost.Range (and through it Boost.MPL and
-# Boost.Iterator). Only their headers are used, and their CMake targets would
-# require the rest of Boost.Range's dependency tree, so they are fetched
-# without being added as projects and only their include directories are
-# published (see target_include_directories below).
-CPMAddPackage( URI "gh:boostorg/sort#${boost_ver}"     DOWNLOAD_ONLY YES )
 CPMAddPackage( URI "gh:boostorg/range#${boost_ver}"    DOWNLOAD_ONLY YES )
 CPMAddPackage( URI "gh:boostorg/mpl#${boost_ver}"      DOWNLOAD_ONLY YES ) # Boost.Range dependency
 CPMAddPackage( URI "gh:boostorg/iterator#${boost_ver}" DOWNLOAD_ONLY YES ) # Boost.Range dependency
 
-CPMAddPackage( "gh:psiha/config_ex#master" )
-CPMAddPackage( "gh:psiha/std_fix#master"   )
-CPMAddPackage( "gh:psiha/err#master"       )
-CPMAddPackage( "gh:psiha/build#master" ) # PSI_COLD
+CPMAddPackage( "gh:psiha/err#master" )
 
 if ( ${CMAKE_SYSTEM_NAME} MATCHES "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" )
     set( PSI_USE_LINKER "lld" ) # for thinlto-cache-dir support
@@ -135,14 +183,13 @@ option( PSI_VM_JEMALLOC  "Enable jemalloc allocator wrapper"              OFF )
 option( PSI_VM_TCMALLOC  "Enable tcmalloc (Google) allocator wrapper"     OFF )
 
 include( vm.cmake )
+psi_vm_attach_containers_dependencies()
 include( module.cmake )
 
 target_link_libraries( psi_vm PUBLIC
-  Boost::container
   Boost::core
   Boost::assert
   Boost::integer
-  Boost::move
   Boost::preprocessor
   Boost::stl_interfaces
   Boost::winapi
@@ -150,15 +197,10 @@ target_link_libraries( psi_vm PUBLIC
 )
 
 target_include_directories( psi_vm PUBLIC
-  "${build_SOURCE_DIR}/include"
-  "${config_ex_SOURCE_DIR}/include"
   "${err_SOURCE_DIR}/include"
-  "${std_fix_SOURCE_DIR}/include" # vm::vector uses it (in a header)
 )
-# Headers taken without their package's CMake target (see the Boost.Sort note
-# above) are system headers, as the ones such targets publish are.
+# System headers, as above (see the Boost.Sort note)
 target_include_directories( psi_vm SYSTEM PUBLIC
-  "${sort_SOURCE_DIR}/include"
   "${range_SOURCE_DIR}/include"
   "${mpl_SOURCE_DIR}/include"
   "${iterator_SOURCE_DIR}/include"
@@ -182,8 +224,8 @@ if ( PSI_VM_MIMALLOC AND NOT TARGET mimalloc-static )
 endif()
 
 if ( PSI_VM_MIMALLOC AND TARGET mimalloc-static )
-    target_link_libraries( psi_vm PUBLIC mimalloc-static )
-    target_compile_definitions( psi_vm PUBLIC PSI_VM_HAS_MIMALLOC=1 )
+    target_link_libraries( psi_vm_containers PUBLIC mimalloc-static )
+    target_compile_definitions( psi_vm_containers PUBLIC PSI_VM_HAS_MIMALLOC=1 )
 endif()
 
 

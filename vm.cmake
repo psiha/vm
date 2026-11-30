@@ -1,15 +1,116 @@
-# https://gitlab.kitware.com/cmake/cmake/-/issues/25725
-# https://github.com/llvm/llvm-project/issues/83435
-#...and yet and yet...still w/ Clang 19.5 VS 17.14.16
-if ( CMAKE_CXX_COMPILER_ID MATCHES Clang AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT MATCHES MSVC )
-    unset( CMAKE_CXX_STANDARD )
-    add_compile_options( $<$<COMPILE_LANGUAGE:CXX>:/clang:-std=gnu++2c> )
-else()
-    set( CMAKE_CXX_STANDARD 26 )
-    if ( MSVC ) # CMAKE_CXX_STANDARD is ignored??
-        add_compile_options( -std:c++latest )
+# Two library targets:
+#
+#   psi::vm_containers (psi_vm_containers)
+#       The containers (vector, heap_vector, fc_vector, small_vector,
+#       strided_vector, the flat maps and sets, ...), their allocators and their
+#       out-of-line error functions. It compiles no memory mapping code.
+#   psi::vm (psi_vm)
+#       Everything: the memory mapping code and the containers that are built on
+#       it (vm_vector, mmap_threshold_vector, b_plus_tree). It links
+#       psi::vm_containers, so a program that links psi::vm gets both.
+#
+# A project that wants only the containers sets PSI_VM_CONTAINERS_ONLY before it
+# includes this file. Then only psi::vm_containers is defined, this file changes
+# no global setting, and the target states what its headers require.
+#
+# This file fetches nothing. The including project provides the dependencies of
+# each target (psi.vm's CMakeLists.txt does that for its own build and for CPM
+# consumers):
+#   psi_vm_containers - the include directories of psi.build, config_ex and
+#       std_fix, and of Boost's Assert, Config, Integer, Sort, StaticAssert
+#       and TypeTraits. The dlmalloc, jemalloc and tcmalloc allocator adapters
+#       additionally need their allocator's library.
+#   psi_vm - err, and the remaining Boost libraries that the mapping code uses.
+# A project that links only psi::vm may attach all of them to psi_vm: the one
+# source file of psi_vm_containers needs no dependency to compile.
+
+if ( NOT PSI_VM_CONTAINERS_ONLY )
+    # https://gitlab.kitware.com/cmake/cmake/-/issues/25725
+    # https://github.com/llvm/llvm-project/issues/83435
+    #...and yet and yet...still w/ Clang 19.5 VS 17.14.16
+    if ( CMAKE_CXX_COMPILER_ID MATCHES Clang AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT MATCHES MSVC )
+        unset( CMAKE_CXX_STANDARD )
+        add_compile_options( $<$<COMPILE_LANGUAGE:CXX>:/clang:-std=gnu++2c> )
+    else()
+        set( CMAKE_CXX_STANDARD 26 )
+        if ( MSVC ) # CMAKE_CXX_STANDARD is ignored??
+            add_compile_options( -std:c++latest )
+        endif()
     endif()
 endif()
+
+###################
+## psi::vm_containers
+###################
+
+set( vm_containers_sources "${CMAKE_CURRENT_LIST_DIR}/src/containers/errors.cpp" )
+
+add_library( psi_vm_containers STATIC ${vm_containers_sources} )
+add_library( psi::vm_containers ALIAS psi_vm_containers )
+target_include_directories( psi_vm_containers PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include" )
+
+# Optional allocator support: if the host project sets PSI_VM_MIMALLOC and
+# provides the mimalloc-static target, link it and define the feature macro.
+# The macro selects the default allocator of heap_vector, so it belongs to the
+# containers target: every user of the containers then sees the same one.
+if ( PSI_VM_MIMALLOC AND TARGET mimalloc-static )
+    target_link_libraries( psi_vm_containers PUBLIC mimalloc-static )
+    target_compile_definitions( psi_vm_containers PUBLIC PSI_VM_HAS_MIMALLOC=1 )
+endif()
+
+# The same for dlmalloc: dlmalloc_allocator calls the dlmalloc that the compiled
+# Boost.Container library contains.
+if ( PSI_VM_DLMALLOC AND TARGET Boost::container )
+    target_link_libraries( psi_vm_containers PUBLIC Boost::container )
+    target_compile_definitions( psi_vm_containers PUBLIC PSI_VM_HAS_DLMALLOC=1 )
+endif()
+
+# Debugger visualizers — Visual Studio and Ninja generators handle .natvis natively;
+# CodeLLDB (VSCode) picks them up via CMake Tools target-source discovery.
+if ( CMAKE_GENERATOR MATCHES "Visual Studio|Ninja" )
+    target_sources( psi_vm_containers PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/psi_vm.natvis>" )
+endif()
+
+if ( PSI_VM_CONTAINERS_ONLY )
+    # No global setting selects the language standard here, so the target asks
+    # for the one its headers need.
+    target_compile_features( psi_vm_containers PUBLIC cxx_std_23 )
+
+    # psi.build's build options define the allocation overcommit policy globally.
+    # A project that does not include them, or that includes them with
+    # PSI_DO_NOT_ADD_DEFAULT_BUILD_FLAGS set, gets the definitions from this
+    # target, with psi.build's default policy for the platform unless the project
+    # sets PSI_MALLOC_OVERCOMMIT_POLICY.
+    if ( NOT DEFINED PSI_common_compile_definitions OR PSI_DO_NOT_ADD_DEFAULT_BUILD_FLAGS )
+        set( overcommit_policy "${PSI_MALLOC_OVERCOMMIT_POLICY}" )
+        if ( NOT overcommit_policy )
+            if ( WIN32 )
+                set( overcommit_policy Disabled )
+            elseif ( APPLE OR ANDROID )
+                set( overcommit_policy Full )
+            else()
+                set( overcommit_policy Partial )
+            endif()
+        endif()
+        set( noexcept_except_bad_alloc "" )
+        if ( overcommit_policy STREQUAL "Full" )
+            set( noexcept_except_bad_alloc noexcept )
+        endif()
+        target_compile_definitions( psi_vm_containers PUBLIC
+            PSI_OVERCOMMIT_Disabled=0
+            PSI_OVERCOMMIT_Partial=1
+            PSI_OVERCOMMIT_Full=2
+            PSI_MALLOC_OVERCOMMIT=PSI_OVERCOMMIT_${overcommit_policy}
+            PSI_NOEXCEPT_EXCEPT_BADALLOC=${noexcept_except_bad_alloc}
+        )
+    endif()
+
+    return()
+endif()
+
+###################
+## psi::vm
+###################
 
 # TODO finish and replace file globbing
 #set( vm_public_headers
@@ -23,6 +124,7 @@ endif()
 #)
 file( GLOB_RECURSE vm_public_headers "${CMAKE_CURRENT_LIST_DIR}/include/*.hpp" )
 file( GLOB_RECURSE vm_sources        "${CMAKE_CURRENT_LIST_DIR}/src/*"         )
+list( REMOVE_ITEM  vm_sources ${vm_containers_sources} ) # psi_vm_containers compiles these
 
 source_group( TREE ${CMAKE_CURRENT_LIST_DIR}/include/psi/vm FILES ${vm_public_headers} )
 source_group( TREE ${CMAKE_CURRENT_LIST_DIR}/src            FILES ${vm_sources}        )
@@ -41,7 +143,7 @@ endforeach()
 
 add_library( psi_vm STATIC ${vm_public_headers} ${vm_sources} )
 add_library( psi::vm ALIAS psi_vm )
-target_include_directories( psi_vm PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include" )
+target_link_libraries( psi_vm PUBLIC psi_vm_containers )
 
 if ( CMAKE_SYSTEM_NAME MATCHES "Linux" )
   target_compile_definitions( psi_vm PRIVATE _GNU_SOURCE )
@@ -50,17 +152,4 @@ endif()
 # Minimum Windows version: Win11 (placeholder VM APIs guaranteed available)
 if ( WIN32 )
   target_compile_definitions( psi_vm PUBLIC NTDDI_VERSION=0x0A00000E )
-endif()
-
-# Optional allocator support: if the host project sets PSI_VM_MIMALLOC and
-# provides the mimalloc-static target, link it and define the feature macro.
-if ( PSI_VM_MIMALLOC AND TARGET mimalloc-static )
-    target_link_libraries( psi_vm PUBLIC mimalloc-static )
-    target_compile_definitions( psi_vm PUBLIC PSI_VM_HAS_MIMALLOC=1 )
-endif()
-
-# Debugger visualizers — Visual Studio and Ninja generators handle .natvis natively;
-# CodeLLDB (VSCode) picks them up via CMake Tools target-source discovery.
-if ( CMAKE_GENERATOR MATCHES "Visual Studio|Ninja" )
-    target_sources( psi_vm PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}/psi_vm.natvis>" )
 endif()
