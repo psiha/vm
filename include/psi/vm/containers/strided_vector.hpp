@@ -1005,10 +1005,9 @@ private:
     // capacity()==0, and empty()==true; all mutation methods assert
     // stride_ >= 1 so callers that want to mutate must first call
     // reset(stride). This gives callers a sentinel — `numDims()==0` means
-    // "never configured" — which matches what every "is this freshly
-    // constructed?" site in the rama code wanted anyway (the old default
-    // of 1 was a silent foot-gun; see hemofarm regression, psi.vm commit
-    // c7a35c1's follow-ups).
+    // "never configured" — which is what a caller that asks "is this freshly
+    // constructed?" needs. The old default of 1 made a vector that was never
+    // configured look configured.
     stride_type         stride_{ 0 };
 }; // class strided_vector
 

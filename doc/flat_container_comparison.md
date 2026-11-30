@@ -35,7 +35,7 @@ All three implementations target the C++23 flat associative container adaptors s
 **Development effort context:**
 - **MS STL**: ~2.5 years (Jun 2023 -- Feb 2026), 269 commits, 85 nontrivial PRs, 11+ contributors. Merged via [PR #6071](https://github.com/microsoft/STL/pull/6071).
 - **libc++**: Developed independently, shipping since LLVM 19+.
-- **psi::vm**: Single-author library, designed for a specific high-performance application (RAMA data warehouse), with custom container backends (`vm_vector`, `heap_vector`, `fc_vector`).
+- **psi::vm**: Single-author library, designed for a specific high-performance application, with custom container backends (`vm_vector`, `heap_vector`, `fc_vector`).
 
 ---
 
