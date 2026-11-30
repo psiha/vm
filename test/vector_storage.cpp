@@ -25,15 +25,22 @@
 #endif
 
 #include <boost/container/detail/version_type.hpp> // how Boost.Container reads Allocator::version
+#include <boost/container/flat_set.hpp>
+#include <boost/container/vector.hpp>
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <new>
 #include <stdexcept>
+#include <tuple>
 
 #include <algorithm>
 #include <cstdint>
 #include <numeric>
 #include <ranges>
+#include <set>
+#include <string>
+#include <vector>
 //------------------------------------------------------------------------------
 namespace psi::vm
 {
@@ -179,10 +186,7 @@ TEST( vector_storage, fc_vector_is_fixed_storage_alias )
 
 
 ////////////////////////////////////////////////////////////////////////////////
-// dlmalloc allocator (via Boost.Container's compiled alloc_lib)
-// Only available when the host project compiles alloc_lib.c and defines
-// PSI_VM_HAS_DLMALLOC=1. In the standalone psi.vm build the compiled
-// allocator library is not available.
+// dlmalloc allocator (the CMake option PSI_VM_DLMALLOC)
 ////////////////////////////////////////////////////////////////////////////////
 
 #if PSI_VM_HAS_DLMALLOC
@@ -230,6 +234,29 @@ TEST( vector_storage, dlmalloc_allocator_try_expand )
     EXPECT_EQ( vec.size(), 1000u );
     EXPECT_EQ( vec[ 0 ], 0 );
     EXPECT_EQ( vec[ 999 ], 999 );
+}
+
+TEST( vector_storage, dlmalloc_allocator_shrink )
+{
+    using storage = heap_storage<std::uint32_t, std::size_t, dlmalloc_allocator<std::uint32_t>>;
+    vector<storage> vec;
+    for ( std::uint32_t i{ 0 }; i < 1000; ++i )
+        vec.push_back( i );
+    vec.shrink_to_fit();
+    auto const * const block{ vec.data() };
+    // One element less leaves a tail that is too small for dlmalloc to free, and
+    // three elements leave one that it frees: the block stays in place both times.
+    for ( std::uint32_t const size : { 999U, 3U } )
+    {
+        vec.resize( size );
+        vec.shrink_to_fit();
+        EXPECT_EQ( vec.data(), block );
+        EXPECT_TRUE( std::ranges::equal( vec, std::views::iota( 0U, size ) ) );
+    }
+    vec.resize( 0 );
+    vec.shrink_to_fit();
+    EXPECT_TRUE( vec.empty() );
+    dlmalloc_allocator<std::uint32_t>::trim();
 }
 
 #endif // PSI_VM_HAS_DLMALLOC
@@ -381,6 +408,15 @@ static_assert(  boost::container::dtl::version<allocator     <int>>::value == 2 
 #if PSI_VM_HAS_DLMALLOC
 static_assert(  boost::container::dtl::version<dlmalloc_allocator<int>>::value == 2 );
 #endif
+// psi.vm's allocation flags have the type and the values of Boost.Container's.
+static_assert( std::is_same_v<allocation_flags::type, boost::container::allocation_type> );
+static_assert( allocation_flags::allocate_new        == boost::container::allocate_new        );
+static_assert( allocation_flags::expand_fwd          == boost::container::expand_fwd          );
+static_assert( allocation_flags::expand_bwd          == boost::container::expand_bwd          );
+static_assert( allocation_flags::shrink_in_place     == boost::container::shrink_in_place     );
+static_assert( allocation_flags::nothrow_allocation  == boost::container::nothrow_allocation  );
+static_assert( allocation_flags::zero_memory         == boost::container::zero_memory         );
+static_assert( allocation_flags::try_shrink_in_place == boost::container::try_shrink_in_place );
 #if PSI_VM_HAS_MIMALLOC
 static_assert(  boost::container::dtl::version<mimalloc_allocator      <int>>::value == 2 );
 static_assert(  boost::container::dtl::version<mi_heap_allocator       <int>>::value == 2 );
@@ -1141,6 +1177,215 @@ TEST( vector_storage, a_byte_typed_allocator_matches_the_default_storage )
 }
 
 
+////////////////////////////////////////////////////////////////////////////////
+// Boost.Container's containers over psi.vm's version 2 allocators: they
+// allocate, expand and shrink their blocks through allocation_command.
+////////////////////////////////////////////////////////////////////////////////
+
+// The allocator that it derives from does the work; this one records the
+// commands that arrive.
+template <typename Allocator>
+struct recording_allocator : Allocator
+{
+    using version = version_2_tag<recording_allocator>;
+    template <class U> struct rebind { using other = recording_allocator<typename Allocator::template rebind<U>::other>; };
+
+    static inline allocation_flags::type commands{ 0 };
+
+    [[ nodiscard ]] typename Allocator::pointer allocation_command
+    (
+        allocation_flags::type          const command,
+        typename Allocator::size_type   const limit_size,
+        typename Allocator::size_type &       size,
+        typename Allocator::pointer   &       reuse
+    )
+    {
+        commands |= command;
+        return static_cast<Allocator &>( *this ).allocation_command( command, limit_size, size, reuse );
+    }
+}; // struct recording_allocator
+
+// Long enough to own a heap block, so that an element which a container moves or
+// destroys wrongly shows up.
+std::string long_string( std::uint32_t const i ) { return std::string( 32, 'x' ) + std::to_string( i ); }
+
+template <typename Allocator>
+void exercise_boost_vector()
+{
+    using allocator = recording_allocator<Allocator>;
+    allocator::commands = 0;
+    boost::container::vector<std::string, allocator> vec;
+    std::vector<std::string> expected;
+    auto const matches{ [&] { return std::ranges::equal( vec, expected ); } };
+
+    for ( std::uint32_t i{ 0 }; i < 500; ++i )
+    {
+        vec     .push_back( long_string( i ) );
+        expected.push_back( long_string( i ) );
+    }
+    ASSERT_TRUE( matches() );
+
+    // insertions in the middle of a block without room for them
+    for ( std::uint32_t i{ 0 }; i < 5; ++i )
+    {
+        auto const count{ static_cast<std::uint32_t>( vec.capacity() - vec.size() ) + 1 };
+        vec     .insert( vec     .begin() + 7, count, long_string( i ) );
+        expected.insert( expected.begin() + 7, count, long_string( i ) );
+    }
+    ASSERT_TRUE( matches() );
+
+    vec.reserve( vec.capacity() * 2 );
+    ASSERT_TRUE( matches() );
+
+    expected.assign( vec.capacity() + 100, long_string( 1 ) );
+    vec     .assign( expected.begin(), expected.end() );
+    ASSERT_TRUE( matches() );
+
+    vec     .erase( vec     .begin() + 3, vec     .end() );
+    expected.erase( expected.begin() + 3, expected.end() );
+    auto const * const block   { vec.data    () };
+    auto         const capacity{ vec.capacity() };
+    vec.shrink_to_fit();
+    EXPECT_EQ( vec.data(), block ); // Boost.Container shrinks only in place
+    EXPECT_LE( vec.capacity(), capacity );
+    EXPECT_TRUE( matches() );
+
+    // growth after the shrink
+    for ( std::uint32_t i{ 0 }; i < 500; ++i )
+    {
+        vec     .push_back( long_string( i ) );
+        expected.push_back( long_string( i ) );
+    }
+    EXPECT_TRUE( matches() );
+
+    auto constexpr all_commands
+    {
+        allocation_flags::allocate_new | allocation_flags::expand_fwd | allocation_flags::expand_bwd | allocation_flags::shrink_in_place
+    };
+    EXPECT_EQ( allocator::commands & all_commands, all_commands );
+} // exercise_boost_vector()
+
+template <typename Allocator>
+void exercise_boost_flat_set()
+{
+    using allocator = recording_allocator<Allocator>;
+    allocator::commands = 0;
+    boost::container::flat_set<std::string, std::less<std::string>, allocator> set;
+    std::set<std::string> expected;
+    auto const matches{ [&] { return std::ranges::equal( set, expected ); } };
+
+    for ( std::uint32_t i{ 0 }; i < 500; ++i )
+    {
+        auto const key{ long_string( ( i * 7919 ) % 503 ) };
+        set     .insert( key );
+        expected.insert( key );
+    }
+    ASSERT_TRUE( matches() );
+
+    std::vector<std::string> more;
+    for ( std::uint32_t i{ 0 }; i < 1000; ++i )
+        more.push_back( long_string( 10000 + i ) );
+    set     .insert( more.begin(), more.end() );
+    expected.insert( more.begin(), more.end() );
+    ASSERT_TRUE( matches() );
+
+    for ( auto const & key : more )
+    {
+        set     .erase( key );
+        expected.erase( key );
+    }
+    set.shrink_to_fit();
+    EXPECT_TRUE( matches() );
+    EXPECT_NE( allocator::commands & allocation_flags::allocate_new   , 0U );
+    EXPECT_NE( allocator::commands & allocation_flags::shrink_in_place, 0U );
+} // exercise_boost_flat_set()
+
+// A block of an over aligned type: an allocator whose in place operations need
+// the default alignment (MSVC's _expand) must not apply them to it.
+struct alignas( 64 ) over_aligned
+{
+    std::uint64_t value;
+    bool operator==( over_aligned const & ) const = default;
+};
+
+template <typename Allocator>
+void exercise_boost_vector_over_aligned()
+{
+    boost::container::vector<over_aligned, recording_allocator<Allocator>> vec;
+    for ( std::uint64_t i{ 0 }; i < 1000; ++i )
+    {
+        vec.push_back( { i } );
+        ASSERT_EQ( reinterpret_cast<std::uintptr_t>( vec.data() ) % alignof( over_aligned ), 0U );
+    }
+    vec.resize( 5 );
+    vec.shrink_to_fit();
+    for ( std::uint64_t i{ 0 }; i < 5; ++i )
+        EXPECT_EQ( vec[ i ].value, i );
+}
+
+// A command that may not allocate a new block and cannot expand or shrink the
+// old one in place returns nullptr with nothrow_allocation and throws without it.
+// Boost.Container's stable_reserve sends such a command without the flag.
+template <typename Allocator>
+void exercise_failing_command()
+{
+    namespace af = allocation_flags;
+    Allocator allocator;
+    auto const block{ allocator.allocate( 8 ) };
+    auto const fails{ [&]( af::type const command, typename Allocator::size_type const target )
+    {
+        auto reuse{ block  };
+        auto size { target };
+        EXPECT_EQ   ( allocator.allocation_command( command | af::nothrow_allocation, target, size, reuse ), nullptr );
+        EXPECT_THROW( std::ignore = allocator.allocation_command( command, target, size, reuse ), std::bad_alloc );
+    } };
+    fails( af::expand_fwd, ( std::size_t{ 1 } << 40 ) / sizeof( *block ) ); // far beyond any heap block
+    if constexpr ( !has_try_shrink_in_place<Allocator> )
+        fails( af::shrink_in_place, 1 );
+    allocator.deallocate( block, 8 );
+}
+
+TEST( vector_storage, boost_containers_over_crt_allocator )
+{
+    exercise_boost_vector             <crt_allocator<std::string >>();
+    exercise_boost_flat_set           <crt_allocator<std::string >>();
+    exercise_boost_vector_over_aligned<crt_allocator<over_aligned>>();
+    exercise_failing_command          <crt_allocator<std::uint64_t>>();
+}
+
+#if PSI_VM_HAS_MIMALLOC
+TEST( vector_storage, boost_containers_over_mimalloc_allocator )
+{
+    exercise_boost_vector             <mimalloc_allocator<std::string >>();
+    exercise_boost_flat_set           <mimalloc_allocator<std::string >>();
+    exercise_boost_vector_over_aligned<mimalloc_allocator<over_aligned>>();
+    exercise_failing_command          <mimalloc_allocator<std::uint64_t>>();
+}
+#endif
+
+#if PSI_VM_HAS_DLMALLOC
+TEST( vector_storage, boost_containers_over_dlmalloc_allocator )
+{
+    exercise_boost_vector             <dlmalloc_allocator<std::string >>();
+    exercise_boost_flat_set           <dlmalloc_allocator<std::string >>();
+    exercise_boost_vector_over_aligned<dlmalloc_allocator<over_aligned>>();
+    exercise_failing_command          <dlmalloc_allocator<std::uint64_t>>();
+}
+#endif
+
+
 //------------------------------------------------------------------------------
 } // namespace psi::vm
 //------------------------------------------------------------------------------
+
+namespace
+{
+    // A program that imports both namespaces gets no ambiguous flag names.
+    [[ maybe_unused ]] consteval auto all_boost_flags()
+    {
+        using namespace psi::vm;
+        using namespace boost::container;
+        return allocate_new | expand_fwd | expand_bwd | shrink_in_place | nothrow_allocation | zero_memory | try_shrink_in_place;
+    }
+    static_assert( all_boost_flags() == 0x7F );
+} // namespace

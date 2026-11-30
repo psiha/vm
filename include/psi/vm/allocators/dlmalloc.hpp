@@ -13,9 +13,9 @@
 ///   - boost_cont_shrink: in-place shrink
 ///   - boost_cont_size: query actual allocation size
 ///
-/// Requires the compiled Boost.Container allocator library (alloc_lib.c)
-/// which provides the boost_cont_* C functions. Define PSI_VM_HAS_DLMALLOC=1
-/// when this library is available (rama builds define it automatically).
+/// Requires the compiled Boost.Container library, whose alloc_lib.c provides
+/// the boost_cont_* C functions. The CMake option PSI_VM_DLMALLOC links that
+/// library and defines PSI_VM_HAS_DLMALLOC=1.
 ///
 /// Copyright (c) Domagoj Saric 2026.
 ///
@@ -45,7 +45,7 @@ extern "C"
     std::size_t boost_cont_size    ( void const * p ) noexcept;
     int         boost_cont_grow    ( void * oldmem, std::size_t minbytes, std::size_t maxbytes, std::size_t * received ) noexcept;
     int         boost_cont_shrink  ( void * oldmem, std::size_t minbytes, std::size_t maxbytes, std::size_t * received, int do_commit ) noexcept;
-    int         boost_cont_malloc_trim( std::size_t pad ) noexcept;
+    int         boost_cont_trim    ( std::size_t pad ) noexcept;
 } // extern "C"
 //------------------------------------------------------------------------------
 namespace psi::vm
@@ -120,7 +120,7 @@ struct dlmalloc_allocator
         auto const target_bytes{ target_size * sizeof( T ) };
         std::size_t received{ 0 };
         ::boost_cont_shrink( current_address, target_bytes, target_bytes, &received, true );
-        return current_address; // dlmalloc shrink always succeeds (stays in-place)
+        return current_address; // dlmalloc shrinks in place
     }
 
     /// Query the actual usable size of the allocation.
@@ -133,7 +133,7 @@ struct dlmalloc_allocator
     /// Release unused memory back to the OS.
     static void trim() noexcept
     {
-        ::boost_cont_malloc_trim( 0 );
+        ::boost_cont_trim( 0 );
     }
 
     // --- allocator traits ---
@@ -157,7 +157,10 @@ struct dlmalloc_allocator
     {
         auto const target_bytes{ target_size * sizeof( T ) };
         std::size_t received{ 0 };
-        return ::boost_cont_shrink( ptr, target_bytes, target_bytes, &received, true ) != 0;
+        // boost_cont_shrink() reports failure for a tail too small to become a
+        // free block of its own: the block then keeps it and stays in place.
+        ::boost_cont_shrink( ptr, target_bytes, target_bytes, &received, true );
+        return true;
     }
 }; // struct dlmalloc_allocator
 

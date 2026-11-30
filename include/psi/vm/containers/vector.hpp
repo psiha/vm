@@ -1097,7 +1097,7 @@ public:
     //! <b>Throws</b>: If memory allocation throws, T's constructor from a
     //!   dereferenced InpIt throws or T's copy/move constructor/assignment throws.
     //!
-    //! <b>Complexity</b>: Linear to boost::container::iterator_distance [first, last).
+    //! <b>Complexity</b>: Linear in the distance from first to last.
     template <std::input_iterator InIt>
     iterator insert( const_iterator const position, InIt const first, InIt const last )
     {

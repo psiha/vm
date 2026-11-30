@@ -130,7 +130,7 @@ template < typename T, typename sz_t = std::size_t >
 class allocator
 {
 private:
-    using allocation_commands = std::uint8_t;
+    using allocation_commands = allocation_flags::type;
 
     allocator_backing_mapping * p_storage_{ nullptr };
 
@@ -147,11 +147,6 @@ public:
     using difference_type = std::make_signed_t<size_type>;
 
     using version = version_2_tag<allocator>;
-
-#if 0 // not supported
-    using void_multiallocation_chain = boost::container::dtl::basic_multiallocation_chain<void *>;
-    using      multiallocation_chain = boost::container::dtl::transform_multiallocation_chain<void_multiallocation_chain, T>;
-#endif
 
     //!Obtains an allocator that allocates
     //!objects of type T2
@@ -225,25 +220,25 @@ public:
     {
         BOOST_ASSERT_MSG( p_storage_, "No assigned storage" );
 
-        namespace bc = boost::container;
+        namespace af = allocation_flags;
 
-        BOOST_ASSERT_MSG( !( command & bc::expand_bwd  ) || ( command & bc::expand_fwd ), "Unimplemented command" );
-        BOOST_ASSERT_MSG( !( command & bc::zero_memory )                                , "Unimplemented command" );
-        BOOST_ASSERT_MSG( !!( command & bc::shrink_in_place ) != !!( command & ( bc::allocate_new | bc::expand_fwd | bc::expand_bwd ) ), "Conflicting commands" );
+        BOOST_ASSERT_MSG( !( command & af::expand_bwd  ) || ( command & af::expand_fwd ), "Unimplemented command" );
+        BOOST_ASSERT_MSG( !( command & af::zero_memory )                                , "Unimplemented command" );
+        BOOST_ASSERT_MSG( !!( command & af::shrink_in_place ) != !!( command & ( af::allocate_new | af::expand_fwd | af::expand_bwd ) ), "Conflicting commands" );
 
         BOOST_ASSERT( !reuse || reuse == to_t_ptr( p_storage_->data() ) );
         auto const preferred_size     { prefer_in_recvd_out_size };
         auto const preferred_byte_size{ static_cast<size_type>( preferred_size * sizeof( T ) ) };
         auto const current_size       { to_t_sz( p_storage_->mapped_size() ) };
         bool success{ false };
-        if ( reuse && ( command & bc::expand_fwd ) )
+        if ( reuse && ( command & af::expand_fwd ) )
         {
             BOOST_ASSUME( preferred_size >= current_size );
             success = p_storage_->expand( preferred_byte_size );
             BOOST_ASSUME( to_t_sz( p_storage_->mapped_size() ) <= limit_size );
         }
         else
-        if ( reuse && ( command & ( bc::shrink_in_place | bc::try_shrink_in_place ) ) )
+        if ( reuse && ( command & ( af::shrink_in_place | af::try_shrink_in_place ) ) )
         {
             BOOST_ASSUME( preferred_size <= current_size );
             p_storage_->shrink( preferred_byte_size );
@@ -252,7 +247,7 @@ public:
             success = true;
         }
         else
-        if ( command & bc::allocate_new )
+        if ( command & af::allocate_new )
         {
             auto ptr{ p_storage_->initial_allocation( preferred_byte_size ) };
             if ( ptr ) [[ likely ]]
@@ -274,7 +269,7 @@ public:
             return to_t_ptr( p_storage_->data() );
         }
 
-        if ( !( command & bc::nothrow_allocation ) )
+        if ( !( command & af::nothrow_allocation ) )
             detail::throw_bad_alloc();
 
         return nullptr;

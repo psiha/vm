@@ -49,7 +49,6 @@ CPMAddPackage( URI "gh:boostorg/static_assert#${boost_ver}" ${containers_depende
 CPMAddPackage( URI "gh:boostorg/config#${boost_ver}"        ${containers_dependency_mode} ) # Boost::core dependency
 CPMAddPackage( URI "gh:boostorg/type_traits#${boost_ver}"   ${containers_dependency_mode} ) # Boost::utility and Boost.Sort dependency
 CPMAddPackage( URI "gh:boostorg/assert#${boost_ver}"        ${containers_dependency_mode} )
-CPMAddPackage( URI "gh:boostorg/container#${boost_ver}"     ${containers_dependency_mode} ) # the containers use its headers; dlmalloc_allocator its library
 CPMAddPackage( URI "gh:boostorg/integer#${boost_ver}"       ${containers_dependency_mode} )
 
 # Boost.Sort: sort.hpp takes pdqsort and pdqsort_branchless from it, and
@@ -76,7 +75,7 @@ function( psi_vm_attach_containers_dependencies )
         "${config_ex_SOURCE_DIR}/include"
         "${std_fix_SOURCE_DIR}/include" # vm::vector uses it (in a header)
     )
-    foreach( library IN ITEMS assert config container integer sort static_assert type_traits )
+    foreach( library IN ITEMS assert config integer sort static_assert type_traits )
         target_include_directories( psi_vm_containers SYSTEM PUBLIC "${${library}_SOURCE_DIR}/include" )
     endforeach()
 endfunction()
@@ -87,10 +86,17 @@ if ( PSI_VM_CONTAINERS_ONLY )
     return()
 endif()
 
+# Only dlmalloc_allocator needs Boost.Container: it calls the dlmalloc that the
+# compiled Boost.Container library contains.
+option( PSI_VM_DLMALLOC "Enable dlmalloc allocator wrapper (pulls and builds Boost.Container)" OFF )
+if ( PSI_VM_DLMALLOC AND NOT TARGET Boost::container )
+    CPMAddPackage( "gh:boostorg/intrusive#${boost_ver}" ) # Boost::container dependency
+    CPMAddPackage( "gh:boostorg/move#${boost_ver}"      ) # Boost::container dependency
+    CPMAddPackage( "gh:boostorg/container#${boost_ver}" )
+endif()
+
 # The dependencies of the rest of the library
 CPMAddPackage( "gh:boostorg/throw_exception#${boost_ver}" ) # Boost::core dependency
-CPMAddPackage( "gh:boostorg/intrusive#${boost_ver}"       ) # Boost::container dependency
-CPMAddPackage( "gh:boostorg/move#${boost_ver}"            ) # Boost::container dependency
 CPMAddPackage( "gh:boostorg/io#${boost_ver}"              ) # Boost::utility dependency
 CPMAddPackage( "gh:boostorg/predef#${boost_ver}"          ) # Boost::winapi dependency
 CPMAddPackage( "gh:boostorg/core#${boost_ver}"            )
@@ -181,7 +187,6 @@ psi_vm_attach_containers_dependencies()
 include( module.cmake )
 
 target_link_libraries( psi_vm PUBLIC
-  Boost::container
   Boost::core
   Boost::assert
   Boost::integer

@@ -83,6 +83,27 @@ set( vm_test_sources
 
 add_executable( vm_unit_tests EXCLUDE_FROM_ALL ${vm_test_sources} )
 target_link_libraries( vm_unit_tests PRIVATE GTest::gtest_main psi::vm )
+# Some tests compare psi.vm's containers with Boost.Container's, or give psi.vm's
+# allocators to Boost.Container's containers. Boost.Container's headers include
+# headers of Boost.Intrusive and Boost.Move. When the Boost::container target
+# exists (with PSI_VM_DLMALLOC, or from a parent project), the tests use it.
+# Otherwise only the headers are downloaded, under CPM names of their own: CPM
+# adds a name once, so under the usual names a parent project that adds one of
+# these libraries after psi.vm would get this download, which has no target.
+if ( TARGET Boost::container )
+    target_link_libraries( vm_unit_tests PRIVATE Boost::container )
+else()
+    foreach( library IN ITEMS container intrusive move )
+        CPMAddPackage(
+            NAME              psi_vm_test_boost_${library}
+            GITHUB_REPOSITORY boostorg/${library}
+            GIT_TAG           ${boost_ver}
+            GIT_SHALLOW       TRUE
+            DOWNLOAD_ONLY     YES
+        )
+        target_include_directories( vm_unit_tests SYSTEM PRIVATE "${psi_vm_test_boost_${library}_SOURCE_DIR}/include" )
+    endforeach()
+endif()
 if ( PSI_VM_BENCH_ABSL )
     target_link_libraries     ( vm_unit_tests PRIVATE absl::btree )
     target_compile_definitions( vm_unit_tests PRIVATE HAVE_ABSL=1 )

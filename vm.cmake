@@ -17,10 +17,9 @@
 # each target (psi.vm's CMakeLists.txt does that for its own build and for CPM
 # consumers):
 #   psi_vm_containers - the include directories of psi.build, config_ex and
-#       std_fix, and of Boost's Assert, Config, Container (headers only),
-#       Integer, Sort, StaticAssert and TypeTraits. The dlmalloc,
-#       jemalloc and tcmalloc allocator adapters additionally need their
-#       allocator's library.
+#       std_fix, and of Boost's Assert, Config, Integer, Sort, StaticAssert
+#       and TypeTraits. The dlmalloc, jemalloc and tcmalloc allocator adapters
+#       additionally need their allocator's library.
 #   psi_vm - err, and the remaining Boost libraries that the mapping code uses.
 # A project that links only psi::vm may attach all of them to psi_vm: the one
 # source file of psi_vm_containers needs no dependency to compile.
@@ -57,6 +56,13 @@ target_include_directories( psi_vm_containers PUBLIC "${CMAKE_CURRENT_LIST_DIR}/
 if ( PSI_VM_MIMALLOC AND TARGET mimalloc-static )
     target_link_libraries( psi_vm_containers PUBLIC mimalloc-static )
     target_compile_definitions( psi_vm_containers PUBLIC PSI_VM_HAS_MIMALLOC=1 )
+endif()
+
+# The same for dlmalloc: dlmalloc_allocator calls the dlmalloc that the compiled
+# Boost.Container library contains.
+if ( PSI_VM_DLMALLOC AND TARGET Boost::container )
+    target_link_libraries( psi_vm_containers PUBLIC Boost::container )
+    target_compile_definitions( psi_vm_containers PUBLIC PSI_VM_HAS_DLMALLOC=1 )
 endif()
 
 # Debugger visualizers — Visual Studio and Ninja generators handle .natvis natively;

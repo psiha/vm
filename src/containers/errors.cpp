@@ -50,9 +50,19 @@ namespace psi::vm::detail
 #   endif
 }
 #endif
-// This one does not depend on the overcommit policy: a length error reports a
-// request that the size type cannot express, and no allocation policy makes such
-// a request acceptable. See the declaration in allocators/allocator_base.hpp.
+// This one does not depend on the overcommit policy: a failed in place command is
+// not a failed allocation. See the declaration in allocators/allocator_base.hpp.
+[[ noreturn ]] PSI_VM_COLD void throw_command_failure()
+{
+#ifdef _MSC_VER
+    std::_Xbad_alloc();
+#else
+    throw std::bad_alloc{};
+#endif
+}
+// A length error does not depend on the policy either: it reports a request that
+// the size type cannot express, and no allocation policy makes such a request
+// acceptable. See the declaration in allocators/allocator_base.hpp.
 [[ noreturn ]] PSI_VM_COLD void throw_length_error()
 {
     throw std::length_error{ "psi::vm: requested size exceeds the allocator's addressable byte range" };
