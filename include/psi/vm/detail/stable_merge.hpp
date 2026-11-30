@@ -14,13 +14,27 @@
 ///       - a plain merge for moderately unequal runs;
 ///       - a merge without data dependent branches for similar runs of small
 ///         elements.
-///   * Larger runs are split by binary search and rotated into two independent
-///     smaller merges until each fits. A rotation moves its shorter side through
-///     the scratch storage when that fits and swaps equal blocks otherwise.
+///   * Two runs that are both at least twice as long as the scratch storage
+///     (or the stack buffer) use a block merge. Elements of one run that go
+///     after (or before) the whole other run first pass it in one rotation
+///     when there are many of them. Then both runs are cut into blocks as
+///     long as the scratch storage, the blocks take their places in the order
+///     of their first elements, and each block is merged on the way with the
+///     elements in front of it that are not in place yet, through the scratch
+///     storage, by single steps and by galloping over runs. Each element
+///     moves two to three times. An array on the stack records the order of
+///     the blocks that wait for their place, so the merge needs no
+///     comparisons to find the next block and borrows no elements from the
+///     runs.
+///   * Other larger runs are split by binary search and rotated into two
+///     independent smaller merges until each fits one of the cases above. A
+///     rotation moves its shorter side through the scratch storage when that
+///     fits and swaps equal blocks otherwise.
 /// For a short run of m elements merged into a long run of n elements the merge
 /// makes O(m log(n/m + 1)) comparisons. It moves O(n + m) elements when the
-/// shorter run fits the scratch storage and O((n + m) log(m / s)) elements
-/// with s elements of scratch storage otherwise.
+/// shorter run fits the scratch storage of s elements or the block merge
+/// applies (to a left run of up to 4096 s elements), and O((n + m) log(m / s))
+/// elements otherwise.
 ///
 /// Sources of the techniques. Only ideas and published descriptions were used;
 /// no code was copied from any of them:
@@ -45,6 +59,21 @@
 ///     adaptive_merge by Ion Gaztanaga (https://github.com/boostorg/move, Boost
 ///     Software License 1.0), which psi.vm used before and which served as the
 ///     baseline of the measurements behind the constants below.
+///   * The block merge combines three published designs:
+///       - blocks placed in the order of their first elements, each merged
+///         with the rest of the previous blocks that is not in place yet:
+///         P.-S. Kim and A. Kutzner, "Ratio based stable in-place merging",
+///         TAMC 2008, LNCS 4978, and Boost.Move's adaptive_merge (above);
+///       - the left blocks as a group that rolls through the right run: a
+///         right block takes the place of the first block of the group, which
+///         moves to the end of the group, and the smallest left block leaves
+///         the group: WikiSort by Mike McFadden
+///         (https://github.com/BonzaiThePenguin/WikiSort, public domain);
+///       - the merge through external scratch storage in one pass that also
+///         moves the displaced block into the place of the merged block, and
+///         block tags held in a small array of integers instead of elements
+///         borrowed from the runs: Boost.Move's adaptive_merge (the develop
+///         branch, 2026).
 ///
 /// Copyright (c) Domagoj Saric.
 ///
@@ -61,14 +90,23 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <type_traits>
 #include <utility>
 
 #if defined( _MSC_VER ) && !defined( __clang__ )
 #   include <intrin.h>
 #   define PSI_VM_DETAIL_MERGE_NOINLINE __declspec( noinline )
-#else
+#   define PSI_VM_DETAIL_MERGE_INLINE   __forceinline
+#elif defined( __clang__ )
 #   define PSI_VM_DETAIL_MERGE_NOINLINE [[ gnu::noinline ]]
+#   define PSI_VM_DETAIL_MERGE_INLINE   inline
+#else
+    // GCC stopped inlining the buffered merges into merge() when merge() grew,
+    // which made small merges 15% slower. Clang inlines them on its own.
+#   define PSI_VM_DETAIL_MERGE_NOINLINE [[ gnu::noinline ]]
+#   define PSI_VM_DETAIL_MERGE_INLINE   [[ gnu::always_inline ]] inline
 #endif
 //------------------------------------------------------------------------------
 namespace psi::vm::detail::stable_merge
@@ -96,6 +134,23 @@ inline constexpr std::size_t gallop_stride_bytes{ 4096 };
 // shorter run until the pieces fit, so a larger buffer saves passes over the
 // data: 16 KiB instead of 4 KiB made such merges 15 to 50% faster.
 inline constexpr std::size_t stack_buffer_bytes{ 16384 };
+// A merge of two runs that are both at least block_merge_ratio times longer
+// than the buffer uses the block merge, when the buffer holds at least
+// block_merge_min_buffer elements and the left run makes at most max_blocks
+// blocks. With the shorter run 1.25 to 8 times as long as the buffer, the
+// merge by rotations was up to 1.4 times faster below a ratio of 2; from 2 on
+// the block merge took 0.35 to 1.1 times the time of the merge by rotations,
+// and with still less buffer it was up to 4 times faster. The block order
+// takes 4 bytes of stack per block, 16 KiB for 4096 blocks, which cover a left
+// run of up to 1M elements of 64 bytes with the stack buffer alone.
+inline constexpr std::size_t block_merge_ratio     {    2 };
+inline constexpr std::size_t block_merge_min_buffer{   16 };
+inline constexpr std::size_t max_blocks            { 4096 };
+// The block merge gallops after at most this many single steps of a merge
+// loop. Runs of equal keys then move at once: with 64 distinct keys the merge
+// became 5 times faster; on random keys the gallops cost nothing measurable at
+// 256 steps and up to 10% at 64 steps.
+inline constexpr std::size_t block_merge_round     {  256 };
 
 inline void prefetch( void const * const address ) noexcept
 {
@@ -125,22 +180,23 @@ template <typename T>
 inline constexpr std::size_t gallop_max_stride{ std::max<std::size_t>( 1, gallop_stride_bytes / sizeof( T ) ) };
 
 // The first position p in [first, last) for which comp( *p, key ) does not
-// hold, searched from first.
-template <typename T, typename Comparator>
-T * gallop_lower( T * const first, T * const last, T const & key, Comparator & comp ) noexcept
+// hold or, when upper, for which comp( key, *p ) holds, searched from first.
+template <bool upper, typename T, typename Comparator>
+T * gallop( T * const first, T * const last, T const & key, Comparator & comp ) noexcept
 {
     auto const size{ static_cast<std::size_t>( last - first ) };
     std::size_t lo    { 0 };
     std::size_t hi    { 1 };
     std::size_t stride{ 1 };
-    while ( hi < size && comp( first[ hi - 1 ], key ) ) {
+    while ( hi < size && ( upper ? !comp( key, first[ hi - 1 ] ) : comp( first[ hi - 1 ], key ) ) ) {
         lo      = hi;
         stride  = std::min( 2 * stride, gallop_max_stride<T> );
         hi     += stride;
     }
     hi = std::min( hi, size );
     prefetch_range( first + lo, first + hi );
-    return std::lower_bound( first + lo, first + hi, key, comp );
+    if constexpr ( upper ) return std::upper_bound( first + lo, first + hi, key, comp );
+    else                   return std::lower_bound( first + lo, first + hi, key, comp );
 }
 
 // The first position p in [first, last) for which comp( key, *p ) holds,
@@ -160,6 +216,21 @@ T * gallop_upper_back( T * const first, T * const last, T const & key, Comparato
     hi = std::min( hi, size );
     prefetch_range( last - hi, last - lo );
     return std::upper_bound( last - hi, last - lo, key, comp );
+}
+
+// Swaps [first, last) with the range at other. Trivially copyable elements
+// are swapped as bytes: Clang copied each element of 64 bytes through a slot
+// on the stack, and depending on the code layout that made the rotations
+// below up to 4 times slower.
+template <typename T>
+void swap_ranges( T * const first, T * const last, T * const other ) noexcept
+{
+    if constexpr ( std::is_trivially_copyable_v<T> ) {
+        auto * const bytes{ reinterpret_cast<unsigned char *>( first ) };
+        std::swap_ranges( bytes, bytes + static_cast<std::size_t>( last - first ) * sizeof( T ), reinterpret_cast<unsigned char *>( other ) );
+    } else {
+        std::swap_ranges( first, last, other );
+    }
 }
 
 // Rotates [first, middle) behind [middle, last) and returns the new position
@@ -182,7 +253,7 @@ T * rotate( T * first, T * middle, T * last, T * const buffer, std::size_t const
                 std::destroy( buffer, bufferEnd );
                 break;
             }
-            std::swap_ranges( first, middle, middle );
+            swap_ranges( first, middle, middle );
             first   = middle;
             middle += left;
             right  -= left;
@@ -194,7 +265,7 @@ T * rotate( T * first, T * middle, T * last, T * const buffer, std::size_t const
                 std::destroy( buffer, bufferEnd );
                 break;
             }
-            std::swap_ranges( middle - right, middle, middle );
+            swap_ranges( middle - right, middle, middle );
             last    = middle;
             middle -= right;
             left   -= right;
@@ -208,7 +279,7 @@ T * rotate( T * first, T * middle, T * last, T * const buffer, std::size_t const
 // the left run is greater than every element of the right run, and the right
 // run always runs out first.
 template <typename T, typename Comparator>
-void merge_left_buffered( T * const first, T * const middle, T * const last, Comparator & comp, T * const buffer ) noexcept
+PSI_VM_DETAIL_MERGE_INLINE void merge_left_buffered( T * const first, T * const middle, T * const last, Comparator & comp, T * const buffer ) noexcept
 {
     auto const shortSize{ static_cast<std::size_t>( middle - first ) };
     auto const longSize { static_cast<std::size_t>( last - middle ) };
@@ -219,7 +290,7 @@ void merge_left_buffered( T * const first, T * const middle, T * const last, Com
     if ( longSize >= shortSize * gallop_ratio ) {
         for ( ;; ) {
             // the right elements that are less than the next left element
-            T * const rightEnd{ gallop_lower( right, last, *left, comp ) };
+            T * const rightEnd{ gallop<false>( right, last, *left, comp ) };
             out   = std::move( right, rightEnd, out );
             right = rightEnd;
             if ( right == last )
@@ -249,7 +320,7 @@ void merge_left_buffered( T * const first, T * const middle, T * const last, Com
 // element of the right run is less than every element of the left run, and the
 // left run always runs out first.
 template <typename T, typename Comparator>
-void merge_right_buffered( T * const first, T * const middle, T * const last, Comparator & comp, T * const buffer ) noexcept
+PSI_VM_DETAIL_MERGE_INLINE void merge_right_buffered( T * const first, T * const middle, T * const last, Comparator & comp, T * const buffer ) noexcept
 {
     auto const longSize { static_cast<std::size_t>( middle - first ) };
     auto const shortSize{ static_cast<std::size_t>( last - middle ) };
@@ -286,6 +357,198 @@ void merge_right_buffered( T * const first, T * const middle, T * const last, Co
 }
 
 template <typename T, typename Comparator>
+void merge( T * first, T * middle, T * last, Comparator & comp, T * buffer, std::size_t bufferSize ) noexcept;
+
+// The loop of a merge, chosen by the run length ratio (see gallop_ratio).
+enum class merge_loop { gallop, plain, branchless };
+
+// Merges the pending elements in the buffer with a block into the free space
+// at out, which ends where the slot of the block that is being placed begins.
+// Equal elements of the left run go first. When the block lies elsewhere than
+// in that slot, each block element that leaves its place is replaced by the
+// element of the slot at the same offset, so the block that held the slot
+// moves into the place of the merged block. Stops when either side runs out
+// and returns the first element of the block that is left.
+template <bool blockFromLeft, typename T, typename Comparator>
+T * merge_into_free_space( T * & pending, T * const pendingEnd, T * block, T * const blockEnd, T * slot, T * out, Comparator & comp, merge_loop const loop ) noexcept
+{
+    auto const takeBlock{ [ & ]( T const & b, T const & p ) noexcept { return blockFromLeft ? !comp( p, b ) : comp( b, p ); } };
+    bool const elsewhere{ block != slot };
+    // Moves the block elements up to run to the output. The free space in
+    // front of the slot is as large as the rest of the pending elements, so
+    // the run moves in pieces of that size, each of which leaves the slot
+    // before the output reaches it.
+    auto const moveBlockRun{ [ & ]( T * const run ) noexcept {
+        if ( !elsewhere ) {
+            out   = std::move( block, run, out );
+            block = run;
+        }
+        while ( block != run ) {
+            auto const piece{ std::min( run - block, slot - out ) };
+            out = std::move( block, block + piece, out );
+            std::move( slot, slot + piece, block );
+            slot  += piece;
+            block += piece;
+        }
+    } };
+    // Galloping finds the runs of either side that go before the next element
+    // of the other side, and those runs move at once. Unless the run lengths
+    // are skewed, a round of single steps follows each pair of runs: at most
+    // as many steps as there are pending elements, so the output stays in
+    // front of the slot elements that the consumed block elements make room
+    // for, and those move after the round.
+    while ( pending != pendingEnd && block != blockEnd ) {
+        moveBlockRun( gallop<blockFromLeft>( block, blockEnd, *pending, comp ) );
+        if ( block == blockEnd )
+            break;
+        T * const pendingRun{ gallop<!blockFromLeft>( pending, pendingEnd, *block, comp ) };
+        out     = std::move( pending, pendingRun, out );
+        pending = pendingRun;
+        if ( loop == merge_loop::gallop || pending == pendingEnd )
+            continue;
+        T * const start{ block };
+        auto steps{ std::min( { pendingEnd - pending, blockEnd - block, static_cast<std::ptrdiff_t>( block_merge_round ) } ) };
+        if ( loop == merge_loop::branchless ) {
+            for ( ; steps; --steps ) {
+                bool const take{ takeBlock( *block, *pending ) };
+                T * const source{ take ? block : pending };
+                block   += take;
+                pending += !take;
+                *out++ = std::move( *source );
+            }
+        } else {
+            for ( ; steps; --steps ) {
+                if ( takeBlock( *block, *pending ) ) *out++ = std::move( *block  ++ );
+                else                                 *out++ = std::move( *pending++ );
+            }
+        }
+        if ( elsewhere ) {
+            std::move( slot, slot + ( block - start ), start );
+            slot += block - start;
+        }
+    }
+    return block;
+}
+
+// Block merge of two runs that are both longer than the buffer, with blocks of
+// as many elements as the buffer holds. The left run is cut into blocks behind
+// an irregular first block, the right run into blocks before an irregular last
+// part. The blocks of both runs are placed in the order of their first
+// elements (a left block first when they are equal), one slot after the other
+// from the start of the regular left blocks. The left blocks that are not
+// placed yet form a group in the slots in front of the next right block: a
+// right block takes the slot of the first block of the group, which moves to
+// the place of the right block; the smallest left block takes the slot of the
+// first block of the group, which moves to the place of the smallest block.
+// Two arrays on the stack record the order of the group, so the smallest block
+// is found without comparisons and without borrowing elements from the runs.
+// The placement merges each block on the way: the elements that are not in
+// place yet all come from one run (they are pending); a block from the same
+// run puts them in place, and a block from the other run is merged with them,
+// with the pending elements in the buffer, into the free space in front of the
+// slot. The irregular last part of the right run is merged last.
+template <typename T, typename Comparator>
+PSI_VM_DETAIL_MERGE_NOINLINE void block_merge( T * const first, T * const middle, T * const last, Comparator & comp, T * const buffer, std::size_t const blockSize ) noexcept
+{
+    using index = std::uint16_t;
+    static_assert( max_blocks <= std::size_t{ 1 } << 16, "block numbers must fit an index" );
+    auto const leftSize { static_cast<std::size_t>( middle - first ) };
+    auto const rightSize{ static_cast<std::size_t>( last - middle ) };
+    std::size_t const blocks{ leftSize / blockSize };
+    std::size_t const ratio { std::max( leftSize, rightSize ) / std::min( leftSize, rightSize ) };
+    merge_loop  const loop  {
+        ratio >= gallop_ratio ? merge_loop::gallop :
+        ratio >= branchless_ratio || sizeof( T ) > branchless_size ? merge_loop::plain : merge_loop::branchless
+    };
+    T * const rightEnd{ last - rightSize % blockSize };
+    // order[ ( head + i ) % blocks ] is the i-th block of the group, numbered
+    // in the input order, and orderOf[ block ] its index in order. The left
+    // blocks leave the group in the input order, so next is the smallest one.
+    index order  [ max_blocks ];
+    index orderOf[ max_blocks ];
+    for ( std::size_t i{ 0 }; i < blocks; ++i )
+        order[ i ] = orderOf[ i ] = static_cast<index>( i );
+    std::size_t head { 0      };
+    std::size_t count{ blocks };
+    std::size_t next { 0      };
+    auto const wrap{ [ blocks ]( std::size_t const i ) noexcept { return i < blocks ? i : i - blocks; } };
+
+    T *  out        { first                         }; // [first, out) is in place
+    T *  slot       { first + leftSize % blockSize  }; // the slot of the next block
+    T *  pending    { buffer                        }; // the pending elements are [out, slot)
+    T *  pendingEnd { buffer                        }; // or, when buffered, [pending, pendingEnd)
+    bool buffered   { false                         };
+    bool pendingLeft{ true                          };
+    while ( count ) {
+        T * const nextRight{ slot + count * blockSize };
+        T * const smallest { slot + wrap( orderOf[ next ] + blocks - head ) * blockSize };
+        bool const fromLeft{ nextRight == rightEnd || !comp( *nextRight, *smallest ) };
+        T * const block   { fromLeft ? smallest : nextRight };
+        T * const blockEnd{ block + blockSize };
+        // The first block of the group moves to the place of the block.
+        if ( fromLeft ) {
+            order  [ orderOf[ next ] ] = order[ head ];
+            orderOf[ order[ head ] ]   = orderOf[ next ];
+            ++next;
+            --count;
+        } else {
+            std::size_t const tail{ wrap( head + count ) };
+            order  [ tail ]          = order[ head ];
+            orderOf[ order[ tail ] ] = static_cast<index>( tail );
+        }
+        head = wrap( head + 1 );
+
+        T * rest{ block };
+        if ( ( buffered ? pending == pendingEnd : out == slot ) || pendingLeft == fromLeft ) {
+            // The pending elements are in place.
+            if ( buffered ) {
+                std::move( pending, pendingEnd, out );
+                std::destroy( buffer, pendingEnd );
+                buffered = false;
+            }
+            out = slot;
+        } else {
+            if ( !buffered ) {
+                // The pending elements that go before the first element of
+                // the block are in place, the others move to the buffer.
+                out        = pendingLeft ? std::upper_bound( out, slot, *block, comp ) : std::lower_bound( out, slot, *block, comp );
+                pending    = buffer;
+                pendingEnd = std::uninitialized_move( out, slot, buffer );
+                buffered   = true;
+            }
+            T * const pendingBegin{ pending };
+            rest = fromLeft
+                ? merge_into_free_space<true >( pending, pendingEnd, block, blockEnd, slot, out, comp, loop )
+                : merge_into_free_space<false>( pending, pendingEnd, block, blockEnd, slot, out, comp, loop );
+            out += ( pending - pendingBegin ) + ( rest - block );
+            if ( rest != blockEnd ) {
+                std::destroy( buffer, pendingEnd );
+                buffered = false;
+            }
+        }
+        if ( rest != blockEnd ) {
+            // The rest of the block becomes pending: it stays in its slot or,
+            // when the block lies elsewhere, moves to the buffer and makes
+            // room for the rest of the block that held the slot.
+            pendingLeft = fromLeft;
+            if ( block != slot ) {
+                pending    = buffer;
+                pendingEnd = std::uninitialized_move( rest, blockEnd, buffer );
+                std::move( slot + ( rest - block ), slot + blockSize, rest );
+                buffered   = true;
+            }
+        }
+        slot += blockSize;
+    }
+    // The caller trimmed the runs, so the last left block holds the greatest
+    // element: the pending elements are the rest of that block, in its slot.
+    // They are merged with the right blocks that follow, and the irregular
+    // last part of the right run with everything in front of it.
+    merge( out, slot, rightEnd, comp, buffer, blockSize );
+    merge( first, rightEnd, last, comp, buffer, blockSize );
+}
+
+template <typename T, typename Comparator>
 void merge( T * first, T * middle, T * last, Comparator & comp, T * const buffer, std::size_t const bufferSize ) noexcept
 {
     for ( ;; ) {
@@ -301,6 +564,27 @@ void merge( T * first, T * middle, T * last, Comparator & comp, T * const buffer
         if ( left  <= bufferSize                  ) { merge_left_buffered ( first, middle, last, comp, buffer ); return; }
         if ( left == 1 || right == 1 ) {
             rotate( first, middle, last, buffer, bufferSize );
+            return;
+        }
+        if ( bufferSize >= block_merge_min_buffer && std::min( left, right ) >= bufferSize * block_merge_ratio && left <= bufferSize * max_blocks ) {
+            // Left elements greater than the whole right run, and right
+            // elements less than the whole left run, pass the other run in
+            // one rotation when they are at least half as many as the other
+            // run has. The block merge would move each of them two to three
+            // times, the rotation moves each of the other run once more.
+            T * const leftTail { std::upper_bound( first, middle, last[ -1 ], comp ) };
+            T * const rightHead{ std::lower_bound( middle, last, *first, comp ) };
+            if ( 2 * static_cast<std::size_t>( middle - leftTail ) >= right ) {
+                last   = rotate( leftTail, middle, last, buffer, bufferSize );
+                middle = leftTail;
+                continue;
+            }
+            if ( 2 * static_cast<std::size_t>( rightHead - middle ) >= left ) {
+                first  = rotate( first, middle, rightHead, buffer, bufferSize );
+                middle = rightHead;
+                continue;
+            }
+            block_merge( first, middle, last, comp, buffer, bufferSize );
             return;
         }
         // Splits the longer run in half and the other run where the middle
@@ -377,3 +661,4 @@ void adaptive_merge( T * const first, T * const middle, T * const last, Comparat
 //------------------------------------------------------------------------------
 
 #undef PSI_VM_DETAIL_MERGE_NOINLINE
+#undef PSI_VM_DETAIL_MERGE_INLINE

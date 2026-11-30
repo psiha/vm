@@ -16,10 +16,10 @@
 #
 # Toolchain: only clang-cl and the GNU-driver clang have the module scan/BMI rules this needs.
 # CMake ships those rules only for the GNU-driver clang; clang-cl needs them injected (the four
-# CMAKE_CXX_* variables below), matching farseerdev/rama's own cmake/modules.cmake, which proved
-# this shape on clang-cl in production use. MSVC proper and GCC are left alone entirely - the
-# option silently has no effect there (a warning, not a hard error, since CI's default matrix
-# leaves this off and a user turning it on there deserves a clear reason nothing happened).
+# CMAKE_CXX_* variables below). This setup is in production use with clang-cl. MSVC proper and
+# GCC are left alone entirely - the option silently has no effect there (a warning, not a hard
+# error, since CI's default matrix leaves this off and a user turning it on there deserves a clear
+# reason nothing happened).
 #
 # Below this flat `psi.vm` also come several per-subsystem modules (psi.vm.containers,
 # psi.vm.shared_memory, ...) for a consumer that wants only part of the library - see the comment
