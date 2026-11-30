@@ -135,7 +135,7 @@ export extern \"C++\"
         )
         target_link_libraries( psi_vm_module PUBLIC
             Boost::container Boost::core Boost::assert Boost::integer
-            Boost::move Boost::preprocessor Boost::stl_interfaces Boost::winapi Boost::utility
+            Boost::preprocessor Boost::stl_interfaces Boost::winapi Boost::utility
         )
         target_compile_options( psi_vm_module PRIVATE
             $<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/clang:-std=gnu++2c /clang:-Wno-include-angled-in-module-purview /clang:-Wno-reserved-module-identifier>
@@ -245,7 +245,7 @@ export extern \"C++\"
             )
             target_link_libraries( ${target_name} PUBLIC
                 Boost::container Boost::core Boost::assert Boost::integer
-                Boost::move Boost::preprocessor Boost::stl_interfaces Boost::winapi Boost::utility
+                Boost::preprocessor Boost::stl_interfaces Boost::winapi Boost::utility
             )
             target_compile_options( ${target_name} PRIVATE
                 $<$<CXX_COMPILER_FRONTEND_VARIANT:MSVC>:/clang:-std=gnu++2c /clang:-Wno-include-angled-in-module-purview /clang:-Wno-reserved-module-identifier>

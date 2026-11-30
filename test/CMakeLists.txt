@@ -68,6 +68,7 @@ set( vm_test_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/flat_set.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/guarded_operation.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/handle_release.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/inplace_merge.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/lookup_threshold.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/mmap_threshold.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/populate.cpp"

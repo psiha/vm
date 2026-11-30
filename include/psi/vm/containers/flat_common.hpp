@@ -25,7 +25,7 @@
 #include "komparator.hpp"
 #include "lookup.hpp"
 #include "heap_vector.hpp"
-#include "../inplace_merge.hpp" // vm::inplace_merge, PSI_VM_HAS_ADAPTIVE_MERGE
+#include "../inplace_merge.hpp" // vm::inplace_merge
 
 #include <psi/build/attributes.hpp>
 
@@ -149,8 +149,8 @@ namespace detail {
     // Only affect the single-container (set) overload of sort_merge_storage.
     //==============================================================================
     inline constexpr bool use_set_difference_dedup{ true  };  // filter tail against prefix before merge (vs. merge-then-unique)
-    // (the std-vs-movelib in-place-merge selection, incl. the ASan opt-out,
-    // lives in psi/vm/inplace_merge.hpp)
+    // (the in-place merge, including its use of the spare capacity under
+    // AddressSanitizer, lives in psi/vm/inplace_merge.hpp)
 
 
     //==============================================================================

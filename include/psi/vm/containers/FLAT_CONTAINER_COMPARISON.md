@@ -294,6 +294,6 @@ psi::vm flat containers offer several features not present in the C++23
 | **SCARY set iterators** | `flat_set::iterator` IS the underlying `KeyContainer::const_iterator`. Zero overhead, maximum interop with algorithms expecting raw container iterators. |
 | **pdqsort** | Pattern-defeating quicksort replaces `std::sort`. Generally faster on real-world data with adaptive fallbacks. |
 | **`inplace_set_unique_difference`** | Custom pre-merge dedup algorithm: filters the appended tail against the sorted prefix before merging, eliminating the need for a separate `unique` pass. |
-| **`boost::movelib::adaptive_merge`** | Uses spare vector capacity as scratch buffer for merge operations, reducing allocations. |
+| **Allocation free stable merge** | `psi::vm::inplace_merge` uses the spare capacity of the vector as scratch storage, works with any amount of it (including none) and never allocates. A short run gallops into a long one with few comparisons. |
 | **Deducing-this (C++23)** | Eliminates CRTP; a single `find()` in `flat_impl` serves all 4 container types with correct return types. |
 | **Layered `erase_if` dispatch** | `erase_if(container, pred)` delegates to `erase_if(storage, pred)` — storage-level overloads handle set (single container) and map (zip_view + projection) paths independently. |

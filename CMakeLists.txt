@@ -51,7 +51,6 @@ CPMAddPackage( URI "gh:boostorg/type_traits#${boost_ver}"   ${containers_depende
 CPMAddPackage( URI "gh:boostorg/assert#${boost_ver}"        ${containers_dependency_mode} )
 CPMAddPackage( URI "gh:boostorg/container#${boost_ver}"     ${containers_dependency_mode} ) # the containers use its headers; dlmalloc_allocator its library
 CPMAddPackage( URI "gh:boostorg/integer#${boost_ver}"       ${containers_dependency_mode} )
-CPMAddPackage( URI "gh:boostorg/move#${boost_ver}"          ${containers_dependency_mode} )
 
 # Boost.Sort: sort.hpp takes pdqsort and pdqsort_branchless from it, and
 # sort_keys_radix.hpp takes spreadsort from it, whose header reaches into
@@ -77,7 +76,7 @@ function( psi_vm_attach_containers_dependencies )
         "${config_ex_SOURCE_DIR}/include"
         "${std_fix_SOURCE_DIR}/include" # vm::vector uses it (in a header)
     )
-    foreach( library IN ITEMS assert config container integer move sort static_assert type_traits )
+    foreach( library IN ITEMS assert config container integer sort static_assert type_traits )
         target_include_directories( psi_vm_containers SYSTEM PUBLIC "${${library}_SOURCE_DIR}/include" )
     endforeach()
 endfunction()
@@ -91,6 +90,7 @@ endif()
 # The dependencies of the rest of the library
 CPMAddPackage( "gh:boostorg/throw_exception#${boost_ver}" ) # Boost::core dependency
 CPMAddPackage( "gh:boostorg/intrusive#${boost_ver}"       ) # Boost::container dependency
+CPMAddPackage( "gh:boostorg/move#${boost_ver}"            ) # Boost::container dependency
 CPMAddPackage( "gh:boostorg/io#${boost_ver}"              ) # Boost::utility dependency
 CPMAddPackage( "gh:boostorg/predef#${boost_ver}"          ) # Boost::winapi dependency
 CPMAddPackage( "gh:boostorg/core#${boost_ver}"            )
@@ -185,7 +185,6 @@ target_link_libraries( psi_vm PUBLIC
   Boost::core
   Boost::assert
   Boost::integer
-  Boost::move
   Boost::preprocessor
   Boost::stl_interfaces
   Boost::winapi

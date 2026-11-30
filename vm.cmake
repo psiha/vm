@@ -18,7 +18,7 @@
 # consumers):
 #   psi_vm_containers - the include directories of psi.build, config_ex and
 #       std_fix, and of Boost's Assert, Config, Container (headers only),
-#       Integer, Move, Sort, StaticAssert and TypeTraits. The dlmalloc,
+#       Integer, Sort, StaticAssert and TypeTraits. The dlmalloc,
 #       jemalloc and tcmalloc allocator adapters additionally need their
 #       allocator's library.
 #   psi_vm - err, and the remaining Boost libraries that the mapping code uses.

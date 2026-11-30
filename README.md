@@ -112,7 +112,7 @@ A complete, compact [C++23 `std::flat_map`/`std::flat_set`](https://wg21.link/P0
 
 Highlights:
 - Inheritance-based deduplication — deducing-this based CRTP with maximum binary-level not just source-level code sharing and reuse
-- When available, will use adaptive merge and pdq sort (including branchless variant) from the Boost libraries
+- Uses pdq sort (including the branchless variant) from Boost.Sort and its own stable merge, which allocates nothing and uses the spare capacity of the container as scratch storage
 - Avoids the 'double not-less-than _and_ not-greater-than comparison' idiom to perform simple equivalence comparisons (using direct equality comparisons when safe to do so)
 - Optimized bulk insert: append + sort tail + adaptive merge + dedup
 - Optimizations at the micro/ABI level
@@ -211,7 +211,7 @@ A build tree contains psi.vm only once, so the choice holds for the whole projec
 
 Such a configure:
 
-- downloads only `psiha/build`, `psiha/config_ex`, `psiha/std_fix` and eight Boost libraries (`assert`, `config`, `container`, `integer`, `move`, `sort`, `static_assert`, `type_traits`), and uses only their headers;
+- downloads only `psiha/build`, `psiha/config_ex`, `psiha/std_fix` and seven Boost libraries (`assert`, `config`, `container`, `integer`, `sort`, `static_assert`, `type_traits`), and uses only their headers;
 - compiles one source file, `src/containers/errors.cpp`;
 - sets no compiler or linker flag, global definition or standard library, so Clang on Linux keeps whichever standard library the project uses. The target itself asks for C++23.
 
@@ -280,7 +280,7 @@ Fetched automatically at configure time via CPM.cmake (a [containers only](#cont
 
 | Dependency | Version | Purpose |
 |-----------|---------|---------|
-| [Boost](https://www.boost.org/) | 1.90.0 | `container`, `core`, `assert`, `integer`, `move`, `sort`, `stl_interfaces` |
+| [Boost](https://www.boost.org/) | 1.90.0 | `container`, `core`, `assert`, `integer`, `sort`, `stl_interfaces` |
 | [psiha/config_ex](https://github.com/psiha/config_ex) | master | Configuration utilities |
 | [psiha/std_fix](https://github.com/psiha/std_fix) | master | C++ standard library fixes/extensions |
 | [psiha/err](https://github.com/psiha/err) | master | Error handling |
