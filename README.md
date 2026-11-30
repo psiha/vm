@@ -248,7 +248,7 @@ Fetched automatically at configure time via CPM.cmake:
 
 | Dependency | Version | Purpose |
 |-----------|---------|---------|
-| [Boost](https://www.boost.org/) | 1.90.0 | `container`, `core`, `assert`, `integer`, `move`, `stl_interfaces` |
+| [Boost](https://www.boost.org/) | 1.90.0 | `container`, `core`, `assert`, `integer`, `move`, `sort`, `stl_interfaces` |
 | [psiha/config_ex](https://github.com/psiha/config_ex) | master | Configuration utilities |
 | [psiha/std_fix](https://github.com/psiha/std_fix) | master | C++ standard library fixes/extensions |
 | [psiha/err](https://github.com/psiha/err) | master | Error handling |

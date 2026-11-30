@@ -36,15 +36,7 @@
 
 #include <psi/build/no_unique_address.hpp>
 
-#if __has_include( <boost/sort/pdqsort/pdqsort.hpp> )
 #include <boost/sort/pdqsort/pdqsort.hpp>
-#define PSI_VM_PDQSORT(            first, last, comp ) boost::sort::pdqsort           ( first, last, comp )
-#define PSI_VM_PDQSORT_BRANCHLESS( first, last, comp ) boost::sort::pdqsort_branchless( first, last, comp )
-#else
-#include <boost/move/algo/detail/pdqsort.hpp>
-#define PSI_VM_PDQSORT(            first, last, comp ) boost::movelib::pdqsort( first, last, comp )
-#define PSI_VM_PDQSORT_BRANCHLESS( first, last, comp ) boost::movelib::pdqsort( first, last, comp )
-#endif
 
 #include <algorithm>
 #include <functional>
@@ -53,6 +45,9 @@
 #include <ranges>
 #include <type_traits>
 #include <utility>
+//------------------------------------------------------------------------------
+#define PSI_VM_PDQSORT(            first, last, comp ) boost::sort::pdqsort           ( first, last, comp )
+#define PSI_VM_PDQSORT_BRANCHLESS( first, last, comp ) boost::sort::pdqsort_branchless( first, last, comp )
 //------------------------------------------------------------------------------
 namespace psi::vm
 {
@@ -100,7 +95,6 @@ constexpr comparator_erasure comparator_erasure_of{
 ///  * branchless -- always branchless;
 ///  * branching  -- always branching, also for the comparisons Boost.Sort's
 ///                  pdqsort would otherwise partition branchlessly by itself.
-/// Without Boost.Sort both are Boost.Move's pdqsort, which only branches.
 enum struct sort_partitioning : std::uint8_t
 {
     automatic,

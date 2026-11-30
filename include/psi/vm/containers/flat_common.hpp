@@ -280,8 +280,8 @@ namespace detail {
     }
 
     // sort_storage -- sort + conditional dedup, truncating storage in place
-    // Single container (set): Komp is Komparator -- .sort() dispatches to
-    // pdqsort_branchless when available; .comp() yields the raw comparator
+    // Single container (set): Komp is Komparator -- .sort() calls psi::vm::sort
+    // with the comparator's partitioning; .comp() yields the raw comparator
     // for STL functions (fewer template instantiations).
     template <bool Unique, comparator_erasure Erasure, typename KC, typename Komp>
     constexpr void sort_storage( KC & keys, Komp const & komp ) {

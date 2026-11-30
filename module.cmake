@@ -131,6 +131,7 @@ export extern \"C++\"
             "${config_ex_SOURCE_DIR}/include"
             "${err_SOURCE_DIR}/include"
             "${std_fix_SOURCE_DIR}/include"
+            "${sort_SOURCE_DIR}/include" # sort.hpp
         )
         target_link_libraries( psi_vm_module PUBLIC
             Boost::container Boost::core Boost::assert Boost::integer
@@ -240,6 +241,7 @@ export extern \"C++\"
                 "${config_ex_SOURCE_DIR}/include"
                 "${err_SOURCE_DIR}/include"
                 "${std_fix_SOURCE_DIR}/include"
+                "${sort_SOURCE_DIR}/include" # sort.hpp
             )
             target_link_libraries( ${target_name} PUBLIC
                 Boost::container Boost::core Boost::assert Boost::integer
