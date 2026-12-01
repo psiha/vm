@@ -251,18 +251,23 @@ constexpr std::ptrdiff_t run_chunk( std::size_t const ratio ) noexcept
     return static_cast<std::ptrdiff_t>( std::max( run_chunk_min, 4 * ( ratio + 1 ) ) );
 }
 
-// The block length of the block merge: the buffer length, one element shorter
-// when the blocks would span a multiple of 512 bytes. Blocks move between slots
-// at distances of whole blocks. With blocks of 16 KiB (the stack buffer) every
-// such distance is a multiple of 4 KiB, and glibc's memmove then copies
-// backwards (it does so whenever the distance modulo 4 KiB is below 256 bytes,
-// against 4K aliasing); its backward loop ran 1.1 to 1.3 times slower on
-// AMD Zen 5 for blocks that are not in the cache. With one element less, one
-// block distance in sixteen falls into that range.
+// The block length of the block merge: the buffer length, shorter by one
+// cache line (64 bytes, at least one element) when the blocks would span a
+// multiple of 512 bytes. Blocks move between slots at distances of whole
+// blocks. With blocks of 16 KiB (the stack buffer) every such distance is a
+// multiple of 4 KiB, and glibc's memmove then copies backwards (it does so
+// whenever the distance modulo 4 KiB is below 256 bytes, against 4K
+// aliasing); its backward loop ran 1.1 to 1.3 times slower on AMD Zen 5 for
+// blocks that are not in the cache. With one cache line less, one block
+// distance in sixteen falls into that range, and the blocks keep the cache
+// line alignment of the buffer: with one element less, merges of 1e6 16 byte
+// elements with many equal keys and the stack buffer took 1.15 to 1.2 times
+// as long, as they move most of their data as whole blocks.
 template <typename T>
 std::size_t block_length( std::size_t const bufferSize ) noexcept
 {
-    return bufferSize - ( ( bufferSize * sizeof( T ) ) % 512 == 0 );
+    constexpr std::size_t line{ std::max<std::size_t>( 1, 64 / sizeof( T ) ) };
+    return bufferSize - ( ( bufferSize * sizeof( T ) ) % 512 == 0 ? line : 0 );
 }
 
 inline void prefetch( void const * const address ) noexcept
