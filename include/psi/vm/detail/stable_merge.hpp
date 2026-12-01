@@ -26,13 +26,14 @@
 ///   * Elements of one run that go after (or before) the whole other run pass
 ///     it in one rotation when there are many of them.
 ///   * Two runs that are both at least twice as long as the scratch storage
-///     (or the stack buffer) use a block merge. Both runs are cut into
-///     blocks as long as the scratch storage, the blocks take their places in
-///     the order of their first elements, and each block is merged on the way
-///     with the elements in front of it that are not in place yet, through
-///     the scratch storage, by single steps and by galloping over runs. Each
-///     element moves two to three times. An array on the stack records the order of
-///     the blocks that wait for their place, so the merge needs no
+///     (or the stack buffer), or 1.75 times for runs of similar lengths, use
+///     a block merge. Both runs are cut into blocks as long as the scratch
+///     storage, the blocks take their places in the order of their first
+///     elements, and each block is merged on the way with the elements in
+///     front of it that are not in place yet, through the scratch storage, by
+///     single steps and by galloping over runs. Each element moves two to
+///     three times. An array on the stack records the
+///     order of the blocks that wait for their place, so the merge needs no
 ///     comparisons to find the next block and borrows no elements from the
 ///     runs.
 ///   * Other larger runs are split by binary search and rotated into two
@@ -208,9 +209,19 @@ inline constexpr std::size_t stack_buffer_bytes{ 16384 };
 // and with still less buffer it was up to 4 times faster. The block order
 // takes 4 bytes of stack per block, 16 KiB for 4096 blocks, which cover a left
 // run of up to 1M elements of 64 bytes with the stack buffer alone.
-inline constexpr std::size_t block_merge_ratio     {    2 };
-inline constexpr std::size_t block_merge_min_buffer{   16 };
-inline constexpr std::size_t max_blocks            { 4096 };
+// Runs of similar lengths (the longer one less than block_merge_similar_runs
+// times the shorter one) use the block merge from block_merge_similar_ratio
+// (in quarters: 1.75) times the buffer. With the shorter run just under twice
+// as long as the buffer, such merges took 0.72 to 0.96 times the time of the
+// merge by rotations (16 and 64 byte elements, random, clustered and run
+// structured keys; Zen 5, Emerald Rapids and Arrow Lake, GCC, Clang and
+// MSVC). With skewed runs (a ratio of 9) the block merge was 5% slower on
+// Zen 5 and 10% faster on Emerald Rapids, so those keep the threshold of 2.
+inline constexpr std::size_t block_merge_ratio         {    2 };
+inline constexpr std::size_t block_merge_similar_runs  {    4 };
+inline constexpr std::size_t block_merge_similar_ratio4{    7 };
+inline constexpr std::size_t block_merge_min_buffer    {   16 };
+inline constexpr std::size_t max_blocks                { 4096 };
 // The block merge gallops after at most this many single steps of a merge
 // loop. Runs of equal keys then move at once: with 64 distinct keys the merge
 // became 5 times faster; on random keys the gallops cost nothing measurable at
@@ -1020,7 +1031,9 @@ void merge( T * first, T * middle, T * last, Comparator & comp, T * const buffer
             }
         }
         std::size_t const blockSize{ block_length<T>( bufferSize ) };
-        if ( bufferSize >= block_merge_min_buffer && std::min( left, right ) >= bufferSize * block_merge_ratio && left <= blockSize * max_blocks ) {
+        auto        const shorter  { std::min( left, right ) };
+        auto        const quarters { std::max( left, right ) < shorter * block_merge_similar_runs ? block_merge_similar_ratio4 : 4 * block_merge_ratio };
+        if ( bufferSize >= block_merge_min_buffer && 4 * shorter >= bufferSize * quarters && left <= blockSize * max_blocks ) {
             block_merge( first, middle, last, comp, buffer, blockSize );
             return;
         }
