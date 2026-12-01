@@ -903,12 +903,13 @@ T * merge_into_free_space( T * & pendingRef, T * const pendingEnd, T * block, T 
     } };
     // Galloping finds the runs of either side that go before the next element
     // of the other side, and those runs move at once. Unless the run lengths
-    // are skewed, a round of single steps follows each pair of runs: at most
-    // as many steps as there are pending elements, so the output stays in
-    // front of the slot elements that the consumed block elements make room
-    // for, and those move after the round. A pair of gallops that moved at
-    // least a chunk of elements skips the round, and the round ends early on
-    // a run as the loops of the buffered merges notice it (see run_chunk).
+    // are skewed, single steps follow each pair of runs. For elements up to
+    // branchless_size they come in rounds of at most as many steps as there
+    // are pending elements, so the output stays in front of the slot elements
+    // that the consumed block elements make room for, and those move after the
+    // round. A pair of gallops that moved at least a chunk of elements skips
+    // the single steps, and they end early on a run as the loops of the
+    // buffered merges notice it (see run_chunk).
     while ( pending != pendingEnd && block != blockEnd ) {
         T * const blockBefore{ block };
         moveBlockRun( gallop<blockFromLeft>( block, blockEnd, *pending, comp ) );
@@ -918,8 +919,42 @@ T * merge_into_free_space( T * & pendingRef, T * const pendingEnd, T * block, T 
         out     = std::move( pending, pendingRun, out );
         auto const moved{ ( block - blockBefore ) + ( pendingRun - pending ) };
         pending = pendingRun;
-        if ( loop == merge_loop::gallop || pending == pendingEnd || ( gallops_over_runs<T> && moved >= chunk ) )
+        if ( loop == merge_loop::gallop || pending == pendingEnd || moved >= chunk )
             continue;
+        if constexpr ( !gallops_over_runs<T> ) {
+            // Elements larger than branchless_size: single steps without
+            // rounds. Each block element that leaves its place is replaced at
+            // once by the element of the slot at the same offset, so the free
+            // space stays as large as the rest of the pending elements. The
+            // steps stop at a run of a chunk of elements of either side, and
+            // galloping takes over. With rounds, the gallops that began each
+            // round, and the moves of the slot elements and of the runs that
+            // they found, were about one library call per 16 elements in
+            // merges of 1e5 64 byte elements with a 10% new run and a buffer of
+            // sqrt(n) elements.
+            auto const steps{ [ & ]<bool away>() noexcept {
+                std::ptrdiff_t pendingSteps{ 0 };
+                for ( ;; ) {
+                    T * const runStart{ block };
+                    while ( takeBlock( *block, *pending ) ) {
+                        *out++ = std::move( *block );
+                        if constexpr ( away )
+                            *block = std::move( *slot++ );
+                        if ( ++block == blockEnd )
+                            return;
+                    }
+                    if ( block - runStart >= chunk )
+                        return;
+                    pendingSteps = block == runStart ? pendingSteps + 1 : 1;
+                    *out++ = std::move( *pending++ );
+                    if ( pending == pendingEnd || pendingSteps >= chunk )
+                        return;
+                }
+            } };
+            if ( elsewhere ) steps.template operator()<true >();
+            else             steps.template operator()<false>();
+            continue;
+        }
         T * const start{ block };
         auto steps{ std::min( { pendingEnd - pending, blockEnd - block, static_cast<std::ptrdiff_t>( block_merge_round ) } ) };
         if ( loop == merge_loop::branchless ) {
@@ -938,40 +973,26 @@ T * merge_into_free_space( T * & pendingRef, T * const pendingEnd, T * block, T 
                     break;
             }
         } else {
-            // Elements up to branchless_size: a single loop, whose steps that
-            // take a pending element look for runs to gallop over (see
-            // run_chunk); the hint keeps it branchy on x86. Larger elements:
-            // an inner loop over the block elements that go first, which
-            // cannot be turned into selects. With both pointers in registers
-            // Clang turned the single loop into one without branches, which
-            // waits for each comparison; on AArch64 the hint did not prevent
-            // it, and merges of 1e6 16 byte elements with a 10% new run took
-            // 1.35 to 1.75 times as long (Neoverse V2, Apple M4 Pro). The
-            // inner loop made GCC's merges of 4 byte elements 1.25 to 1.5
-            // times slower on Zen 5, so those keep the single loop.
+            // A single loop, whose steps that take a pending element look for
+            // runs to gallop over (see run_chunk); the hint keeps it branchy
+            // on x86. (Larger elements use an inner loop over the block
+            // elements that go first, above, which cannot be turned into
+            // selects. With both pointers in registers Clang turned a single
+            // loop into one without branches, which waits for each
+            // comparison; on AArch64 the hint did not prevent it, and merges of
+            // 1e6 16 byte elements with a 10% new run took 1.35 to 1.75 times
+            // as long (Neoverse V2, Apple M4 Pro). The inner loop made GCC's
+            // merges of 4 byte elements 1.25 to 1.5 times slower on Zen 5, so
+            // those keep the single loop.)
             T * runStart{ block };
-            if constexpr ( gallops_over_runs<T> ) {
-                for ( ; steps; --steps ) {
-                    if ( takeBlock( *block, *pending ) ) [[ likely ]] {
-                        *out++ = std::move( *block++ );
-                    } else {
-                        if ( block - runStart >= chunk )
-                            break;
-                        *out++ = std::move( *pending++ );
-                        runStart = block;
-                    }
-                }
-            } else {
-                while ( steps ) {
-                    while ( takeBlock( *block, *pending ) ) {
-                        *out++ = std::move( *block++ );
-                        if ( !--steps )
-                            break;
-                    }
-                    if ( !steps )
+            for ( ; steps; --steps ) {
+                if ( takeBlock( *block, *pending ) ) [[ likely ]] {
+                    *out++ = std::move( *block++ );
+                } else {
+                    if ( block - runStart >= chunk )
                         break;
                     *out++ = std::move( *pending++ );
-                    --steps;
+                    runStart = block;
                 }
             }
         }
@@ -1011,8 +1032,13 @@ PSI_VM_DETAIL_MERGE_NOINLINE void block_merge( T * const first, T * const middle
     std::size_t const blocks{ leftSize / blockSize };
     std::size_t const ratio { std::max( leftSize, rightSize ) / std::min( leftSize, rightSize ) };
     std::ptrdiff_t const chunk{ run_chunk( ratio ) };
+    // Larger elements gallop from a higher ratio here too (see
+    // medium_gallop_ratio): galloping from gallop_ratio, merges of 1e6 64 byte
+    // elements with a 1% new run and a buffer of sqrt(n) took 1.4 times the
+    // time of Boost.Move on Neoverse V2 and 1.2 on Zen 5, against 1.05 and
+    // 1.1 with the single steps.
     merge_loop  const loop  {
-        ratio >= gallop_ratio ? merge_loop::gallop :
+        ratio >= gallop_ratio_of<T> ? merge_loop::gallop :
         ratio >= branchless_ratio || sizeof( T ) > branchless_size ? merge_loop::plain : merge_loop::branchless
     };
     T * const rightEnd{ last - rightSize % blockSize };
