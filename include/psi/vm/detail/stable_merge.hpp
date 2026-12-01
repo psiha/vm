@@ -775,8 +775,12 @@ enum class merge_loop { gallop, plain, branchless };
 // moves into the place of the merged block. Stops when either side runs out
 // and returns the first element of the block that is left.
 template <bool blockFromLeft, typename T, typename Comparator>
-T * merge_into_free_space( T * & pending, T * const pendingEnd, T * block, T * const blockEnd, T * slot, T * out, Comparator & comp, merge_loop const loop, std::ptrdiff_t const chunk ) noexcept
+T * merge_into_free_space( T * & pendingRef, T * const pendingEnd, T * block, T * const blockEnd, T * slot, T * out, Comparator & comp, merge_loop const loop, std::ptrdiff_t const chunk ) noexcept
 {
+    // A local copy: Clang kept the referenced pointer in memory when it did not
+    // inline this function, and the store and reload of it in each step of the
+    // merge loop made the block merge of 64 byte elements 1.2 times slower.
+    T * pending{ pendingRef };
     auto const takeBlock{ [ & ]( T const & b, T const & p ) noexcept { return blockFromLeft ? !comp( p, b ) : comp( b, p ); } };
     bool const elsewhere{ block != slot };
     // Moves the block elements up to run to the output. The free space in
@@ -833,9 +837,12 @@ T * merge_into_free_space( T * & pending, T * const pendingEnd, T * block, T * c
                     break;
             }
         } else {
+            // The hint keeps the branch: with both pointers in registers,
+            // Clang otherwise turned the loop into one without branches, which
+            // waits for each comparison and was up to 1.4 times slower.
             T * runStart{ block };
             for ( ; steps; --steps ) {
-                if ( takeBlock( *block, *pending ) ) {
+                if ( takeBlock( *block, *pending ) ) [[ likely ]] {
                     *out++ = std::move( *block++ );
                 } else {
                     if ( gallops_over_runs<T> && block - runStart >= chunk )
@@ -850,6 +857,7 @@ T * merge_into_free_space( T * & pending, T * const pendingEnd, T * block, T * c
             slot += block - start;
         }
     }
+    pendingRef = pending;
     return block;
 }
 
