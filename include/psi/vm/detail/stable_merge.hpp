@@ -11,6 +11,10 @@
 ///         finds its place in the long run by an exponential search (with a
 ///         capped stride) and a binary search, and the long run moves in
 ///         blocks;
+///       - for elements larger than 8 bytes, galloping only from a higher
+///         ratio and below it a block step merge, which compares the last
+///         element of the next block of 256 bytes of the long run and moves
+///         the whole block when that element goes first;
 ///       - a plain merge for moderately unequal runs;
 ///       - a merge without data dependent branches for similar runs of small
 ///         elements.
@@ -124,6 +128,45 @@ namespace psi::vm::detail::stable_merge
 inline constexpr std::size_t gallop_ratio    { 16 };
 inline constexpr std::size_t branchless_ratio{  3 };
 inline constexpr std::size_t branchless_size {  8 };
+// Elements larger than branchless_size gallop from a higher ratio: from
+// medium_gallop_ratio up to 32 bytes and from large_gallop_ratio above. Each
+// element of such a merge costs a copy of many bytes, so a comparison that
+// galloping saves is worth little, while each gallop costs about three more
+// branch mispredictions than the plain loop and reads the long run out of
+// order. Galloping from gallop_ratio, merges of 64 byte elements took up to
+// 1.45 times the time of the plain loop at ratios from 32 to 512 in the
+// caches (Arrow Lake) and up to 1.8 times the time of Boost.Move out of them
+// (Zen 5), and merges of 16 byte elements up to 1.7 times the time of the
+// plain loop at ratios from 32 to 64.
+// From block_step_ratio up to the gallop ratio they use the block step loop:
+// it compares the last element of the next block of block_step_bytes of the
+// long run and moves the whole block when that element goes first, and takes
+// single steps otherwise. It reads the long run in order, as the plain loop
+// does, and makes one comparison per block over runs of the long side.
+inline constexpr std::size_t medium_gallop_ratio{  128 };
+inline constexpr std::size_t large_gallop_ratio { 1024 };
+inline constexpr std::size_t block_step_ratio   {   64 };
+inline constexpr std::size_t block_step_bytes   {  256 };
+// When the long run has at least block_step_prefetch_run_bytes, the block step
+// loop prefetches the block block_step_prefetch_bytes ahead of the block that
+// it compares. Merges of 64 byte elements in runs of 64 MiB took 1.14 to 1.16
+// times the time of Boost.Move on Zen 5 with GCC without the prefetch, and
+// 0.95 to 0.97 with it. Shorter runs do without: with the prefetch, merges of
+// runs that fit the caches went from 0.89 to up to 1.24 times the time of
+// Boost.Move on the P cores of Arrow Lake, and merges of runs of a few MiB
+// from 0.88 to up to 1.14 times on its E cores.
+inline constexpr std::size_t block_step_prefetch_bytes    { 4096 };
+inline constexpr std::size_t block_step_prefetch_run_bytes{ std::size_t{ 8 } << 20 };
+
+template <typename T>
+inline constexpr std::size_t gallop_ratio_of
+{
+    sizeof( T ) <= branchless_size ? gallop_ratio        :
+    sizeof( T ) <= 32              ? medium_gallop_ratio :
+                                     large_gallop_ratio
+};
+template <typename T>
+inline constexpr std::size_t block_step_size{ std::max<std::size_t>( 2, block_step_bytes / sizeof( T ) ) };
 // The exponential search of a gallop doubles its stride up to this many bytes
 // and then keeps it, and the binary search that follows prefetches its range.
 // An uncapped search through an array that is not in the cache waits for one
@@ -300,6 +343,48 @@ T * rotate( T * first, T * middle, T * last, T * const buffer, std::size_t const
     return result;
 }
 
+// Moves the size elements at first to out, the first element first, or the
+// last element first when backwards (the order that is safe when out is
+// behind first, or in front of it). The copies are spelled out one by one,
+// so that no block becomes a call to memmove: with a library call per block
+// the block step loop was up to 1.4 times slower on the E cores of Arrow Lake.
+template <std::size_t size, bool backwards, typename T>
+PSI_VM_DETAIL_MERGE_INLINE void move_block( T * const first, T * const out ) noexcept
+{
+    [ & ]<std::size_t... index>( std::index_sequence<index...> ) noexcept {
+        ( ( out[ backwards ? size - 1 - index : index ] = std::move( first[ backwards ? size - 1 - index : index ] ) ), ... );
+    }( std::make_index_sequence<size>{} );
+}
+
+// Moves [first, last) to the range that ends at out, behind it, and returns
+// the start of that range. On Windows, elements larger than branchless_size
+// move in blocks of block_step_size elements when the ranges overlap: the
+// Microsoft C runtime copies overlapping ranges backwards with 16 byte SSE
+// moves only, while it copies forwards with 32 byte AVX moves or rep movsb.
+// Merges of 64 byte elements with a right run of 0.01 % galloped in 1.01 to
+// 1.10 times the time of Boost.Move with that copy, and in 0.82 to 0.89 times
+// with the blocks (P cores of Arrow Lake, Clang and MSVC).
+template <typename T>
+T * move_backward_bulk( T * const first, T * last, T * out ) noexcept
+{
+#if defined( _WIN32 )
+    if constexpr ( std::is_trivially_copyable_v<T> && sizeof( T ) > branchless_size ) {
+        if ( out - last < last - first ) {
+            constexpr std::size_t block{ block_step_size<T> };
+            while ( static_cast<std::size_t>( last - first ) >= block ) {
+                last -= block;
+                out  -= block;
+                move_block<block, true>( last, out );
+            }
+            while ( last != first )
+                *--out = std::move( *--last );
+            return out;
+        }
+    }
+#endif
+    return std::move_backward( first, last, out );
+}
+
 // The merge loops of the buffered merges below and their galloping mode (see
 // run_chunk). The loops keep their positions in local variables and the
 // galloping returns them by value: a lambda that captured the positions by
@@ -436,6 +521,63 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_backwards( T * const first, T * left, T * 
     std::move_backward( rightBegin, right, out );
 }
 
+// The block step loops of the buffered merges for elements larger than
+// branchless_size with skewed runs (see block_step_ratio). Forwards: the left
+// run in the buffer, [left, leftEnd), the right run in place, [right, last),
+// the output from out; the right run runs out first.
+template <typename T, typename Comparator>
+PSI_VM_DETAIL_MERGE_INLINE void block_step_forwards( T * left, T * const leftEnd, T * right, T * const last, T * out, Comparator & comp ) noexcept
+{
+    constexpr std::size_t block   { block_step_size<T> };
+    constexpr std::size_t distance{ block_step_prefetch_bytes / sizeof( T ) };
+    bool const prefetching{ static_cast<std::size_t>( last - right ) * sizeof( T ) >= block_step_prefetch_run_bytes };
+    for ( ;; ) {
+        if ( prefetching && static_cast<std::size_t>( last - right ) >= distance + block )
+            prefetch_range( right + distance, right + distance + block );
+        // a block of right elements that are all less than the next left element
+        if ( static_cast<std::size_t>( last - right ) >= block && comp( right[ block - 1 ], *left ) ) {
+            move_block<block, false>( right, out );
+            right += block;
+            out   += block;
+            continue;
+        }
+        while ( right != last && comp( *right, *left ) )
+            *out++ = std::move( *right++ );
+        if ( right == last )
+            break;
+        *out++ = std::move( *left++ );
+    }
+    std::move( left, leftEnd, out );
+}
+
+// Backwards: the left run in place, [first, left), the right run in the
+// buffer, [rightBegin, right), the output in front of out; the left run runs
+// out first.
+template <typename T, typename Comparator>
+PSI_VM_DETAIL_MERGE_INLINE void block_step_backwards( T * const first, T * left, T * const rightBegin, T * right, T * out, Comparator & comp ) noexcept
+{
+    constexpr std::size_t block   { block_step_size<T> };
+    constexpr std::size_t distance{ block_step_prefetch_bytes / sizeof( T ) };
+    bool const prefetching{ static_cast<std::size_t>( left - first ) * sizeof( T ) >= block_step_prefetch_run_bytes };
+    for ( ;; ) {
+        if ( prefetching && static_cast<std::size_t>( left - first ) >= distance + block )
+            prefetch_range( left - distance - block, left - distance );
+        // a block of left elements that are all greater than the last right element
+        if ( static_cast<std::size_t>( left - first ) >= block && comp( right[ -1 ], left[ -static_cast<std::ptrdiff_t>( block ) ] ) ) {
+            left -= block;
+            out  -= block;
+            move_block<block, true>( left, out );
+            continue;
+        }
+        while ( left != first && comp( right[ -1 ], left[ -1 ] ) )
+            *--out = std::move( *--left );
+        if ( left == first )
+            break;
+        *--out = std::move( *--right );
+    }
+    std::move_backward( rightBegin, right, out );
+}
+
 // Merges a left run that fits the buffer: the left run moves to the buffer and
 // the merge runs forwards. The caller trimmed the runs, so the last element of
 // the left run is greater than every element of the right run, and the right
@@ -446,7 +588,7 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_left_buffered( T * const first, T * const 
     auto const shortSize{ static_cast<std::size_t>( middle - first ) };
     auto const longSize { static_cast<std::size_t>( last - middle ) };
     T * const bufferEnd{ std::uninitialized_move( first, middle, buffer ) };
-    if ( longSize >= shortSize * gallop_ratio ) {
+    if ( longSize >= shortSize * gallop_ratio_of<T> ) {
         T * left { buffer };
         T * right{ middle };
         T * out  { first  };
@@ -460,6 +602,8 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_left_buffered( T * const first, T * const 
             *out++ = std::move( *left++ );
         }
         std::move( left, bufferEnd, out );
+    } else if ( sizeof( T ) > branchless_size && longSize >= shortSize * block_step_ratio ) {
+        block_step_forwards( buffer, bufferEnd, middle, last, first, comp );
     } else {
         std::ptrdiff_t const chunk{ run_chunk( longSize / shortSize ) };
         if ( sizeof( T ) > branchless_size || longSize >= shortSize * branchless_ratio ) merge_forwards<false>( buffer, bufferEnd, middle, last, first, comp, chunk );
@@ -478,20 +622,22 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_right_buffered( T * const first, T * const
     auto const longSize { static_cast<std::size_t>( middle - first ) };
     auto const shortSize{ static_cast<std::size_t>( last - middle ) };
     T * const bufferEnd{ std::uninitialized_move( middle, last, buffer ) };
-    if ( longSize >= shortSize * gallop_ratio ) {
+    if ( longSize >= shortSize * gallop_ratio_of<T> ) {
         T * left { middle    };
         T * right{ bufferEnd };
         T * out  { last      };
         for ( ;; ) {
             // the left elements that are greater than the last right element
             T * const leftBegin{ gallop_back<true>( first, left, right[ -1 ], comp ) };
-            out  = std::move_backward( leftBegin, left, out );
+            out  = move_backward_bulk( leftBegin, left, out );
             left = leftBegin;
             if ( left == first )
                 break;
             *--out = std::move( *--right );
         }
         std::move_backward( buffer, right, out );
+    } else if ( sizeof( T ) > branchless_size && longSize >= shortSize * block_step_ratio ) {
+        block_step_backwards( first, middle, buffer, bufferEnd, last, comp );
     } else {
         std::ptrdiff_t const chunk{ run_chunk( longSize / shortSize ) };
         if ( sizeof( T ) > branchless_size || longSize >= shortSize * branchless_ratio ) merge_backwards<false>( first, middle, buffer, bufferEnd, last, comp, chunk );

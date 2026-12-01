@@ -158,13 +158,14 @@ namespace
     }
 
     // Run lengths that cross the thresholds of each merge loop (ratios 1, 2,
-    // 3, 15, 16 and more, in both directions) and the edge cases of empty and
-    // single element runs.
+    // 3, 15, 16, 64, 128, 1024 and more, in both directions) and the edge
+    // cases of empty and single element runs.
     constexpr std::pair<std::size_t, std::size_t> run_sizes[]
     {
         {     0,     0 }, {     0,     5 }, {     5,     0 }, {     1,     1 }, {     1,    40 }, {    40,     1 },
         {     2,     2 }, {     3,    50 }, {    50,     3 }, {   100,   100 }, {   200,   100 }, {   100,   200 },
         {   300,   100 }, {   100,   300 }, {  1500,   100 }, {  1600,   100 }, {   100,  1600 }, {  1000,  1000 },
+        {   700,    10 }, {    10,   700 }, {  1400,    10 }, {    10,  1400 }, { 30000,    12 }, {    12, 30000 },
         {  5000,   997 }, {  3000,     7 }, {     7,  3000 }, { 20000,    40 }, {    40, 20000 }, { 12000,  4000 },
         // Both runs longer than four times the stack buffer of keys up to 8
         // bytes, or of 16 bytes: the block merge.
