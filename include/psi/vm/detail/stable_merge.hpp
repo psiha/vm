@@ -16,15 +16,15 @@
 ///         elements.
 ///     The last two notice runs of either side in the input and then gallop
 ///     over them, both sides in turn, as long as the runs stay long.
+///   * Elements of one run that go after (or before) the whole other run pass
+///     it in one rotation when there are many of them.
 ///   * Two runs that are both at least twice as long as the scratch storage
-///     (or the stack buffer) use a block merge. Elements of one run that go
-///     after (or before) the whole other run first pass it in one rotation
-///     when there are many of them. Then both runs are cut into blocks as
-///     long as the scratch storage, the blocks take their places in the order
-///     of their first elements, and each block is merged on the way with the
-///     elements in front of it that are not in place yet, through the scratch
-///     storage, by single steps and by galloping over runs. Each element
-///     moves two to three times. An array on the stack records the order of
+///     (or the stack buffer) use a block merge. Both runs are cut into
+///     blocks as long as the scratch storage, the blocks take their places in
+///     the order of their first elements, and each block is merged on the way
+///     with the elements in front of it that are not in place yet, through
+///     the scratch storage, by single steps and by galloping over runs. Each
+///     element moves two to three times. An array on the stack records the order of
 ///     the blocks that wait for their place, so the merge needs no
 ///     comparisons to find the next block and borrows no elements from the
 ///     runs.
@@ -729,12 +729,13 @@ void merge( T * first, T * middle, T * last, Comparator & comp, T * const buffer
             rotate( first, middle, last, buffer, bufferSize );
             return;
         }
-        if ( bufferSize >= block_merge_min_buffer && std::min( left, right ) >= bufferSize * block_merge_ratio && left <= bufferSize * max_blocks ) {
-            // Left elements greater than the whole right run, and right
-            // elements less than the whole left run, pass the other run in
-            // one rotation when they are at least half as many as the other
-            // run has. The block merge would move each of them two to three
-            // times, the rotation moves each of the other run once more.
+        // Left elements greater than the whole right run, and right elements
+        // less than the whole left run, pass the other run in one rotation
+        // when they are at least half as many as the other run has. The block
+        // merge would move each of them two to three times, and the splits
+        // below once per halving of the other run; the rotation moves each
+        // element of the other run once more.
+        {
             T * const leftTail { std::upper_bound( first, middle, last[ -1 ], comp ) };
             T * const rightHead{ std::lower_bound( middle, last, *first, comp ) };
             if ( 2 * static_cast<std::size_t>( middle - leftTail ) >= right ) {
@@ -747,6 +748,8 @@ void merge( T * first, T * middle, T * last, Comparator & comp, T * const buffer
                 middle = rightHead;
                 continue;
             }
+        }
+        if ( bufferSize >= block_merge_min_buffer && std::min( left, right ) >= bufferSize * block_merge_ratio && left <= bufferSize * max_blocks ) {
             block_merge( first, middle, last, comp, buffer, bufferSize );
             return;
         }
