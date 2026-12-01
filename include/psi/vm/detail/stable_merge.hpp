@@ -15,9 +15,11 @@
 ///         ratio and below it a block step merge, which compares the last
 ///         element of the next block of 256 bytes of the long run and moves
 ///         the whole block when that element goes first;
-///       - a plain merge for moderately unequal runs;
+///       - a plain merge for moderately unequal runs (for elements larger than
+///         8 bytes with an inner loop over the elements of the run in place);
 ///       - a merge without data dependent branches for similar runs of small
-///         elements;
+///         elements (on AArch64 of all elements), and a plain merge for similar
+///         runs of larger elements;
 ///       - for similar runs that both fit, a merge without data dependent
 ///         branches that runs from both ends at once.
 ///     The plain and the branchless merges notice runs of either side in the
@@ -69,7 +71,9 @@
 ///     buffer for callers with little scratch storage: Boost.Move's
 ///     adaptive_merge by Ion Gaztanaga (https://github.com/boostorg/move, Boost
 ///     Software License 1.0), which psi.vm used before and which served as the
-///     baseline of the measurements behind the constants below.
+///     baseline of the measurements behind the constants below. The plain
+///     loop for similar runs of larger elements checks the end of the run in
+///     one branch only, as the merge loops of Boost.Move do.
 ///   * The block merge combines three published designs:
 ///       - blocks placed in the order of their first elements, each merged
 ///         with the rest of the previous blocks that is not in place yet:
@@ -143,6 +147,17 @@ namespace psi::vm::detail::stable_merge
 inline constexpr std::size_t gallop_ratio    { 16 };
 inline constexpr std::size_t branchless_ratio{  3 };
 inline constexpr std::size_t branchless_size {  8 };
+// On AArch64 the loop without data dependent branches also merges runs of
+// similar lengths of larger elements: with the plain loops, merges of 1e4 to
+// 1e6 random 16 and 64 byte keys with a 50% new run took 1.05 to 1.15 times the
+// time of Boost.Move on Neoverse V2 with Clang, and 0.87 to 1.02 with the loop
+// without branches, whose selects are cheap there. On x86 that loop lost to
+// the plain loop for elements of 16 bytes and more.
+#if defined( __aarch64__ ) || defined( _M_ARM64 )
+inline constexpr bool branchless_similar_large_elements{ true };
+#else
+inline constexpr bool branchless_similar_large_elements{ false };
+#endif
 // Runs that together fit the scratch storage (or the stack buffer) and whose
 // lengths differ by less than this ratio are merged from both ends at once.
 inline constexpr std::size_t both_ends_ratio {  3 };
@@ -236,10 +251,11 @@ inline constexpr std::size_t block_merge_round     {  256 };
 // as long as the expected run of the longer side on random keys (the run
 // length ratio plus one), and at least run_chunk_min steps, so that on random
 // keys a run of the longer side reaches a chunk with a probability of about
-// 2% (e^-4). Elements larger than branchless_size do not gallop this way:
-// their plain loop predicts its branches on runs, and the extra work in its
-// steps made some merges of 16 and 64 byte elements up to 1.27 times slower on
-// AMD Zen 5.
+// 2% (e^-4). The plain loop of elements larger than branchless_size has an
+// inner loop over the elements of the run in place (see merge_forwards) and
+// checks the length of the run after it, once per element of the buffered
+// run; the single loop of smaller elements checks it in the same place. The
+// block merge (see merge_into_free_space) checks the runs of both sides.
 inline constexpr std::size_t run_chunk_min{ 8 };
 template <typename T>
 inline constexpr bool gallops_over_runs{ sizeof( T ) <= branchless_size };
@@ -435,6 +451,22 @@ T * move_backward_bulk( T * const first, T * last, T * out ) noexcept
     return std::move_backward( first, last, out );
 }
 
+// The loop of a merge, chosen by the run length ratio (see gallop_ratio):
+// galloping, the plain loop, the loop without data dependent branches, and
+// for elements larger than branchless_size with runs of similar lengths a
+// plain loop whose two branches differ (see merge_forwards).
+enum class merge_loop { gallop, plain, branchless, similar };
+
+template <typename T>
+constexpr merge_loop loop_of( std::size_t const ratio ) noexcept
+{
+    return
+        ratio >= gallop_ratio_of<T>                                         ? merge_loop::gallop     :
+        ratio >= branchless_ratio                                           ? merge_loop::plain      :
+        sizeof( T ) <= branchless_size || branchless_similar_large_elements ? merge_loop::branchless :
+                                                                              merge_loop::similar;
+}
+
 // The merge loops of the buffered merges below and their galloping mode (see
 // run_chunk). The loops keep their positions in local variables and the
 // galloping returns them by value: a lambda that captured the positions by
@@ -473,10 +505,10 @@ positions<T> gallop_forwards( T * left, T * const leftEnd, T * right, T * const 
 // the buffered run look at the length of the run, so the steps of the run in
 // place cost nothing more, while chunks would cost a mispredicted loop exit per
 // chunk.
-template <bool branchless, typename T, typename Comparator>
+template <merge_loop loop, typename T, typename Comparator>
 PSI_VM_DETAIL_MERGE_INLINE void merge_forwards( T * left, T * const leftEnd, T * right, T * const last, T * out, Comparator & comp, std::ptrdiff_t const chunk ) noexcept
 {
-    if constexpr ( branchless ) {
+    if constexpr ( loop == merge_loop::branchless ) {
         while ( right != last ) {
             T * const chunkRight{ right };
             auto steps{ std::min( chunk, last - right ) };
@@ -492,12 +524,53 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_forwards( T * left, T * const leftEnd, T *
                 left = p.left; right = p.right; out = p.out;
             }
         }
+    } else if constexpr ( loop == merge_loop::similar ) {
+        // Runs of similar lengths of elements larger than branchless_size:
+        // a plain loop with the end check in one branch only, so that it
+        // stays a loop with branches. On random keys it took 0.9 to 0.95 of
+        // the time of the inner loop below (Zen 5, Clang and GCC).
+        for ( ;; ) {
+            if ( comp( *right, *left ) ) {
+                *out++ = std::move( *right++ );
+                if ( right == last )
+                    break;
+            } else {
+                *out++ = std::move( *left++ );
+            }
+        }
+    } else if constexpr ( !gallops_over_runs<T> ) {
+        // Elements larger than branchless_size: an inner loop over the
+        // elements of the run in place that go first, which cannot become a
+        // loop of selects. Clang turned the single loop below into one
+        // without branches on AArch64, which waits for each comparison:
+        // merges of run structured, clustered and duplicate heavy 16 and 64
+        // byte keys took 1.2 to 2.6 times the time of Boost.Move on Neoverse
+        // V2 with Clang, and 0.7 to 1.0 times with the inner loop. The loop
+        // gallops after a run of a chunk of elements of the run in place.
+        T * runStart{ right };
+        while ( right != last ) {
+            while ( comp( *right, *left ) ) {
+                *out++ = std::move( *right++ );
+                if ( right == last )
+                    break;
+            }
+            if ( right == last )
+                break;
+            if ( right - runStart >= chunk ) {
+                auto const p{ gallop_forwards( left, leftEnd, right, last, out, comp, chunk ) };
+                left = p.left; right = p.right; out = p.out;
+                runStart = right;
+                continue;
+            }
+            *out++ = std::move( *left++ );
+            runStart = right;
+        }
     } else {
         T * runStart{ right };
         while ( right != last ) {
             if ( comp( *right, *left ) ) [[ likely ]] {
                 *out++ = std::move( *right++ );
-            } else if ( !gallops_over_runs<T> || right - runStart < chunk ) [[ likely ]] {
+            } else if ( right - runStart < chunk ) [[ likely ]] {
                 *out++ = std::move( *left++ );
                 runStart = right;
             } else {
@@ -534,10 +607,10 @@ positions<T> gallop_backwards( T * const first, T * left, T * const rightBegin, 
     return { left, right, out };
 }
 
-template <bool branchless, typename T, typename Comparator>
+template <merge_loop loop, typename T, typename Comparator>
 PSI_VM_DETAIL_MERGE_INLINE void merge_backwards( T * const first, T * left, T * const rightBegin, T * right, T * out, Comparator & comp, std::ptrdiff_t const chunk ) noexcept
 {
-    if constexpr ( branchless ) {
+    if constexpr ( loop == merge_loop::branchless ) {
         while ( left != first ) {
             T * const chunkLeft{ left };
             auto steps{ std::min( chunk, left - first ) };
@@ -553,12 +626,41 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_backwards( T * const first, T * left, T * 
                 left = p.left; right = p.right; out = p.out;
             }
         }
+    } else if constexpr ( loop == merge_loop::similar ) {
+        for ( ;; ) {
+            if ( comp( right[ -1 ], left[ -1 ] ) ) {
+                *--out = std::move( *--left );
+                if ( left == first )
+                    break;
+            } else {
+                *--out = std::move( *--right );
+            }
+        }
+    } else if constexpr ( !gallops_over_runs<T> ) {
+        T * runStart{ left };
+        while ( left != first ) {
+            while ( comp( right[ -1 ], left[ -1 ] ) ) {
+                *--out = std::move( *--left );
+                if ( left == first )
+                    break;
+            }
+            if ( left == first )
+                break;
+            if ( runStart - left >= chunk ) {
+                auto const p{ gallop_backwards( first, left, rightBegin, right, out, comp, chunk ) };
+                left = p.left; right = p.right; out = p.out;
+                runStart = left;
+                continue;
+            }
+            *--out = std::move( *--right );
+            runStart = left;
+        }
     } else {
         T * runStart{ left };
         while ( left != first ) {
             if ( comp( right[ -1 ], left[ -1 ] ) ) [[ likely ]] {
                 *--out = std::move( *--left );
-            } else if ( !gallops_over_runs<T> || runStart - left < chunk ) [[ likely ]] {
+            } else if ( runStart - left < chunk ) [[ likely ]] {
                 *--out = std::move( *--right );
                 runStart = left;
             } else {
@@ -656,8 +758,11 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_left_buffered( T * const first, T * const 
         block_step_forwards( buffer, bufferEnd, middle, last, first, comp );
     } else {
         std::ptrdiff_t const chunk{ run_chunk( longSize / shortSize ) };
-        if ( sizeof( T ) > branchless_size || longSize >= shortSize * branchless_ratio ) merge_forwards<false>( buffer, bufferEnd, middle, last, first, comp, chunk );
-        else                                                                           merge_forwards<true >( buffer, bufferEnd, middle, last, first, comp, chunk );
+        switch ( loop_of<T>( longSize / shortSize ) ) {
+            case merge_loop::branchless: merge_forwards<merge_loop::branchless>( buffer, bufferEnd, middle, last, first, comp, chunk ); break;
+            case merge_loop::similar   : merge_forwards<merge_loop::similar   >( buffer, bufferEnd, middle, last, first, comp, chunk ); break;
+            default                    : merge_forwards<merge_loop::plain     >( buffer, bufferEnd, middle, last, first, comp, chunk ); break;
+        }
     }
     std::destroy( buffer, bufferEnd );
 }
@@ -690,8 +795,11 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_right_buffered( T * const first, T * const
         block_step_backwards( first, middle, buffer, bufferEnd, last, comp );
     } else {
         std::ptrdiff_t const chunk{ run_chunk( longSize / shortSize ) };
-        if ( sizeof( T ) > branchless_size || longSize >= shortSize * branchless_ratio ) merge_backwards<false>( first, middle, buffer, bufferEnd, last, comp, chunk );
-        else                                                                           merge_backwards<true >( first, middle, buffer, bufferEnd, last, comp, chunk );
+        switch ( loop_of<T>( longSize / shortSize ) ) {
+            case merge_loop::branchless: merge_backwards<merge_loop::branchless>( first, middle, buffer, bufferEnd, last, comp, chunk ); break;
+            case merge_loop::similar   : merge_backwards<merge_loop::similar   >( first, middle, buffer, bufferEnd, last, comp, chunk ); break;
+            default                    : merge_backwards<merge_loop::plain     >( first, middle, buffer, bufferEnd, last, comp, chunk ); break;
+        }
     }
     std::destroy( buffer, bufferEnd );
 }
@@ -759,9 +867,6 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_both_buffered( T * const first, T * const 
 
 template <typename T, typename Comparator>
 void merge( T * first, T * middle, T * last, Comparator & comp, T * buffer, std::size_t bufferSize ) noexcept;
-
-// The loop of a merge, chosen by the run length ratio (see gallop_ratio).
-enum class merge_loop { gallop, plain, branchless };
 
 // Merges the pending elements in the buffer with a block into the free space
 // at out, which ends where the slot of the block that is being placed begins.
