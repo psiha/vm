@@ -203,6 +203,18 @@ inline constexpr std::size_t gallop_ratio_of
     sizeof( T ) <= medium_size     ? medium_gallop_ratio :
                                      large_gallop_ratio
 };
+// A comparator with state, such as a function pointer, is taken to compare
+// through a call. A comparison then costs more than the moves that galloping
+// saves, so such merges gallop from gallop_ratio for elements of every size.
+// Through a function pointer, merges of 1e6 16 byte elements with a 1% new
+// run and a buffer of half of it took 1.3 times the time of Boost.Move on Zen
+// 5 with the plain loop, and 0.4 galloping. (The loops without data dependent
+// branches stay: for runs of similar lengths they were still up to twice as
+// fast as the plain loop through a call.)
+template <typename Comparator>
+inline constexpr bool calls_to_compare{ !std::is_empty_v<Comparator> };
+template <typename T, typename Comparator>
+inline constexpr std::size_t gallop_ratio_for{ calls_to_compare<Comparator> ? gallop_ratio : gallop_ratio_of<T> };
 template <typename T>
 inline constexpr std::size_t block_step_size{ std::max<std::size_t>( 2, block_step_bytes / sizeof( T ) ) };
 // The exponential search of a gallop doubles its stride up to this many bytes
@@ -466,11 +478,11 @@ T * move_backward_bulk( T * const first, T * last, T * out ) noexcept
 // plain loop whose two branches differ (see merge_forwards).
 enum class merge_loop { gallop, plain, branchless, similar };
 
-template <typename T>
+template <typename T, typename Comparator>
 constexpr merge_loop loop_of( std::size_t const ratio ) noexcept
 {
     return
-        ratio >= gallop_ratio_of<T>                                         ? merge_loop::gallop     :
+        ratio >= gallop_ratio_for<T, Comparator>                            ? merge_loop::gallop     :
         ratio >= branchless_ratio                                           ? merge_loop::plain      :
         sizeof( T ) <= branchless_size || branchless_similar_large_elements ? merge_loop::branchless :
                                                                               merge_loop::similar;
@@ -749,7 +761,7 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_left_buffered( T * const first, T * const 
     auto const shortSize{ static_cast<std::size_t>( middle - first ) };
     auto const longSize { static_cast<std::size_t>( last - middle ) };
     T * const bufferEnd{ std::uninitialized_move( first, middle, buffer ) };
-    if ( longSize >= shortSize * gallop_ratio_of<T> ) {
+    if ( longSize >= shortSize * gallop_ratio_for<T, Comparator> ) {
         T * left { buffer };
         T * right{ middle };
         T * out  { first  };
@@ -767,7 +779,7 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_left_buffered( T * const first, T * const 
         block_step_forwards( buffer, bufferEnd, middle, last, first, comp );
     } else {
         std::ptrdiff_t const chunk{ run_chunk( longSize / shortSize ) };
-        switch ( loop_of<T>( longSize / shortSize ) ) {
+        switch ( loop_of<T, Comparator>( longSize / shortSize ) ) {
             case merge_loop::branchless: merge_forwards<merge_loop::branchless>( buffer, bufferEnd, middle, last, first, comp, chunk ); break;
             case merge_loop::similar   : merge_forwards<merge_loop::similar   >( buffer, bufferEnd, middle, last, first, comp, chunk ); break;
             default                    : merge_forwards<merge_loop::plain     >( buffer, bufferEnd, middle, last, first, comp, chunk ); break;
@@ -786,7 +798,7 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_right_buffered( T * const first, T * const
     auto const longSize { static_cast<std::size_t>( middle - first ) };
     auto const shortSize{ static_cast<std::size_t>( last - middle ) };
     T * const bufferEnd{ std::uninitialized_move( middle, last, buffer ) };
-    if ( longSize >= shortSize * gallop_ratio_of<T> ) {
+    if ( longSize >= shortSize * gallop_ratio_for<T, Comparator> ) {
         T * left { middle    };
         T * right{ bufferEnd };
         T * out  { last      };
@@ -804,7 +816,7 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_right_buffered( T * const first, T * const
         block_step_backwards( first, middle, buffer, bufferEnd, last, comp );
     } else {
         std::ptrdiff_t const chunk{ run_chunk( longSize / shortSize ) };
-        switch ( loop_of<T>( longSize / shortSize ) ) {
+        switch ( loop_of<T, Comparator>( longSize / shortSize ) ) {
             case merge_loop::branchless: merge_backwards<merge_loop::branchless>( first, middle, buffer, bufferEnd, last, comp, chunk ); break;
             case merge_loop::similar   : merge_backwards<merge_loop::similar   >( first, middle, buffer, bufferEnd, last, comp, chunk ); break;
             default                    : merge_backwards<merge_loop::plain     >( first, middle, buffer, bufferEnd, last, comp, chunk ); break;
@@ -1029,7 +1041,7 @@ template <typename T, typename Comparator>
 PSI_VM_DETAIL_MERGE_NOINLINE void merge_right_floating( T * const first, T * const middle, T * const last, Comparator & comp, T * const buffer, std::size_t const capacity ) noexcept
 {
     auto const ratio{ static_cast<std::size_t>( middle - first ) / static_cast<std::size_t>( last - middle ) };
-    merge_loop     const loop { loop_of<T>( ratio ) };
+    merge_loop     const loop { loop_of<T, Comparator>( ratio ) };
     std::ptrdiff_t const chunk{ run_chunk( ratio ) };
     // The ring holds the slots [head, head + count) modulo capacity. Slots
     // fill downwards from the end of the buffer, so [capacity - built,
@@ -1114,7 +1126,7 @@ template <typename T, typename Comparator>
 PSI_VM_DETAIL_MERGE_NOINLINE void merge_left_floating( T * const first, T * const middle, T * const last, Comparator & comp, T * const buffer, std::size_t const capacity ) noexcept
 {
     auto const ratio{ static_cast<std::size_t>( last - middle ) / static_cast<std::size_t>( middle - first ) };
-    merge_loop     const loop { loop_of<T>( ratio ) };
+    merge_loop     const loop { loop_of<T, Comparator>( ratio ) };
     std::ptrdiff_t const chunk{ run_chunk( ratio ) };
     // The ring holds the slots [head, head + count) modulo capacity. Slots
     // fill upwards from the start of the buffer, so [0, built) hold objects.
@@ -1424,7 +1436,7 @@ PSI_VM_DETAIL_MERGE_NOINLINE void block_merge( T * const first, T * const middle
     // time of Boost.Move on Neoverse V2 and 1.2 on Zen 5, against 1.05 and
     // 1.1 with the single steps.
     merge_loop  const loop  {
-        ratio >= gallop_ratio_of<T> ? merge_loop::gallop :
+        ratio >= gallop_ratio_for<T, Comparator> ? merge_loop::gallop :
         ratio >= branchless_ratio || sizeof( T ) > branchless_size ? merge_loop::plain : merge_loop::branchless
     };
     T * const rightEnd{ last - rightSize % blockSize };
