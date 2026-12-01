@@ -239,6 +239,20 @@ constexpr std::ptrdiff_t run_chunk( std::size_t const ratio ) noexcept
     return static_cast<std::ptrdiff_t>( std::max( run_chunk_min, 4 * ( ratio + 1 ) ) );
 }
 
+// The block length of the block merge: the buffer length, one element shorter
+// when the blocks would span a multiple of 512 bytes. Blocks move between slots
+// at distances of whole blocks. With blocks of 16 KiB (the stack buffer) every
+// such distance is a multiple of 4 KiB, and glibc's memmove then copies
+// backwards (it does so whenever the distance modulo 4 KiB is below 256 bytes,
+// against 4K aliasing); its backward loop ran 1.1 to 1.3 times slower on
+// AMD Zen 5 for blocks that are not in the cache. With one element less, one
+// block distance in sixteen falls into that range.
+template <typename T>
+std::size_t block_length( std::size_t const bufferSize ) noexcept
+{
+    return bufferSize - ( ( bufferSize * sizeof( T ) ) % 512 == 0 );
+}
+
 inline void prefetch( void const * const address ) noexcept
 {
 #if defined( __GNUC__ ) || defined( __clang__ )
@@ -997,8 +1011,9 @@ void merge( T * first, T * middle, T * last, Comparator & comp, T * const buffer
                 continue;
             }
         }
-        if ( bufferSize >= block_merge_min_buffer && std::min( left, right ) >= bufferSize * block_merge_ratio && left <= bufferSize * max_blocks ) {
-            block_merge( first, middle, last, comp, buffer, bufferSize );
+        std::size_t const blockSize{ block_length<T>( bufferSize ) };
+        if ( bufferSize >= block_merge_min_buffer && std::min( left, right ) >= bufferSize * block_merge_ratio && left <= blockSize * max_blocks ) {
+            block_merge( first, middle, last, comp, buffer, blockSize );
             return;
         }
         // Splits the longer run in half and the other run where the middle
