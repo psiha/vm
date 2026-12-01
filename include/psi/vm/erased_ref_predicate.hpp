@@ -73,6 +73,11 @@ struct erased_ref_predicate
     fn_t         fn;
     void const * pred;
 
+    // Each comparison is an indirect call: algorithms that can trade
+    // comparisons for moves (the stable merge's galloping) take this into
+    // account.
+    static bool constexpr compares_through_a_call{ true };
+
     [[ gnu::hot, gnu::pure ]] bool operator()( Key const left, Key const right ) const noexcept {
         return fn( pred, left, right );
     }

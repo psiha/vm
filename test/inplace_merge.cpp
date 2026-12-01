@@ -317,6 +317,21 @@ TEST( inplace_merge, galloping_comparison_count )
     EXPECT_LT( comparisons, std::size_t{ 1'000 } ) << "a linear merge would take about " << leftSize;
 }
 
+// The merge gallops from a lower run length ratio when each comparison is a
+// call: through a function pointer, or through the erased comparator, which
+// says so. Other comparators with state are inlined like stateless ones.
+TEST( inplace_merge, comparators_that_call )
+{
+    namespace sm = detail::stable_merge;
+    static_assert(  sm::calls_to_compare<erased_ref_predicate<wide_key>> );
+    static_assert(  sm::calls_to_compare<bool ( * )( wide_key const &, wide_key const & ) noexcept> );
+    static_assert( !sm::calls_to_compare<key_less> );
+    std::uint32_t offset{ 0 };
+    auto const withState{ [ &offset ]( wide_key const & a, wide_key const & b ) noexcept { return a.key + offset < b.key + offset; } };
+    static_assert( !sm::calls_to_compare<decltype( withState )> );
+    EXPECT_TRUE( withState( make<wide_key>( 1, 0 ), make<wide_key>( 2, 1 ) ) );
+}
+
 // The container overload uses the spare capacity as scratch storage. Under
 // AddressSanitizer std::vector may mark that capacity as inaccessible, and the
 // merge must neither trip over that marking nor lose it.

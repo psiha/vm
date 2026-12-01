@@ -203,16 +203,23 @@ inline constexpr std::size_t gallop_ratio_of
     sizeof( T ) <= medium_size     ? medium_gallop_ratio :
                                      large_gallop_ratio
 };
-// A comparator with state, such as a function pointer, is taken to compare
-// through a call. A comparison then costs more than the moves that galloping
-// saves, so such merges gallop from gallop_ratio for elements of every size.
-// Through a function pointer, merges of 1e6 16 byte elements with a 1% new
-// run and a buffer of half of it took 1.3 times the time of Boost.Move on Zen
-// 5 with the plain loop, and 0.4 galloping. (The loops without data dependent
-// branches stay: for runs of similar lengths they were still up to twice as
-// fast as the plain loop through a call.)
+// A comparator that compares through a call the compiler cannot inline: a
+// pointer to a function, or a class that says so with a static member
+// compares_through_a_call (psi::vm::erased_ref_predicate does). A comparison
+// then costs more than the moves that galloping saves, so such merges gallop
+// from gallop_ratio for elements of every size. Through a function pointer,
+// merges of 1e6 16 byte elements with a 1% new run and a buffer of half of it
+// took 1.3 times the time of Boost.Move on Zen 5 with the plain loop, and 0.4
+// galloping. (The loops without data dependent branches stay: for runs of
+// similar lengths they were still up to twice as fast as the plain loop
+// through a call.) Other comparators with state, such as the lambda that holds
+// a reference to a comparator that is too large to pass by value, are
+// inlined: taking them for calls made merges of 16 and 64 byte elements with
+// new runs of 0.5% to 2% take 1.1 to 1.7 times the time of Boost.Move (Zen 5,
+// Emerald Rapids, and Neoverse V2 with GCC), and 0.75 to 1.04 times with the
+// loops of an inlined comparator.
 template <typename Comparator>
-inline constexpr bool calls_to_compare{ !std::is_empty_v<Comparator> };
+inline constexpr bool calls_to_compare{ std::is_pointer_v<Comparator> || requires { requires Comparator::compares_through_a_call; } };
 template <typename T, typename Comparator>
 inline constexpr std::size_t gallop_ratio_for{ calls_to_compare<Comparator> ? gallop_ratio : gallop_ratio_of<T> };
 template <typename T>
