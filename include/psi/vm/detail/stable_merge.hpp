@@ -856,18 +856,40 @@ T * merge_into_free_space( T * & pendingRef, T * const pendingEnd, T * block, T 
                     break;
             }
         } else {
-            // The hint keeps the branch: with both pointers in registers,
-            // Clang otherwise turned the loop into one without branches, which
-            // waits for each comparison and was up to 1.4 times slower.
+            // Elements up to branchless_size: a single loop, whose steps that
+            // take a pending element look for runs to gallop over (see
+            // run_chunk); the hint keeps it branchy on x86. Larger elements:
+            // an inner loop over the block elements that go first, which
+            // cannot be turned into selects. With both pointers in registers
+            // Clang turned the single loop into one without branches, which
+            // waits for each comparison; on AArch64 the hint did not prevent
+            // it, and merges of 1e6 16 byte elements with a 10% new run took
+            // 1.35 to 1.75 times as long (Neoverse V2, Apple M4 Pro). The
+            // inner loop made GCC's merges of 4 byte elements 1.25 to 1.5
+            // times slower on Zen 5, so those keep the single loop.
             T * runStart{ block };
-            for ( ; steps; --steps ) {
-                if ( takeBlock( *block, *pending ) ) [[ likely ]] {
-                    *out++ = std::move( *block++ );
-                } else {
-                    if ( gallops_over_runs<T> && block - runStart >= chunk )
+            if constexpr ( gallops_over_runs<T> ) {
+                for ( ; steps; --steps ) {
+                    if ( takeBlock( *block, *pending ) ) [[ likely ]] {
+                        *out++ = std::move( *block++ );
+                    } else {
+                        if ( block - runStart >= chunk )
+                            break;
+                        *out++ = std::move( *pending++ );
+                        runStart = block;
+                    }
+                }
+            } else {
+                while ( steps ) {
+                    while ( takeBlock( *block, *pending ) ) {
+                        *out++ = std::move( *block++ );
+                        if ( !--steps )
+                            break;
+                    }
+                    if ( !steps )
                         break;
                     *out++ = std::move( *pending++ );
-                    runStart = block;
+                    --steps;
                 }
             }
         }
