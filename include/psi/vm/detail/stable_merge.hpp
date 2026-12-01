@@ -164,6 +164,7 @@ inline constexpr std::size_t both_ends_ratio {  3 };
 // long run and moves the whole block when that element goes first, and takes
 // single steps otherwise. It reads the long run in order, as the plain loop
 // does, and makes one comparison per block over runs of the long side.
+inline constexpr std::size_t medium_size        {   32 };
 inline constexpr std::size_t medium_gallop_ratio{  128 };
 inline constexpr std::size_t large_gallop_ratio { 1024 };
 inline constexpr std::size_t block_step_ratio   {   64 };
@@ -183,7 +184,7 @@ template <typename T>
 inline constexpr std::size_t gallop_ratio_of
 {
     sizeof( T ) <= branchless_size ? gallop_ratio        :
-    sizeof( T ) <= 32              ? medium_gallop_ratio :
+    sizeof( T ) <= medium_size     ? medium_gallop_ratio :
                                      large_gallop_ratio
 };
 template <typename T>
@@ -422,18 +423,20 @@ PSI_VM_DETAIL_MERGE_INLINE void move_block( T * const first, T * const out ) noe
 }
 
 // Moves [first, last) to the range that ends at out, behind it, and returns
-// the start of that range. On Windows, elements larger than branchless_size
-// move in blocks of block_step_size elements when the ranges overlap: the
+// the start of that range. On Windows, elements larger than medium_size move
+// in blocks of block_step_size elements when the ranges overlap: the
 // Microsoft C runtime copies overlapping ranges backwards with 16 byte SSE
 // moves only, while it copies forwards with 32 byte AVX moves or rep movsb.
 // Merges of 64 byte elements with a right run of 0.01 % galloped in 1.01 to
 // 1.10 times the time of Boost.Move with that copy, and in 0.82 to 0.89 times
-// with the blocks (P cores of Arrow Lake, Clang and MSVC).
+// with the blocks (P cores of Arrow Lake, Clang and MSVC). Elements of 16
+// bytes keep the library copy: MSVC's code for their blocks made such merges
+// of 1e3 to 1e4 elements twice as slow.
 template <typename T>
 T * move_backward_bulk( T * const first, T * last, T * out ) noexcept
 {
 #if defined( _WIN32 )
-    if constexpr ( std::is_trivially_copyable_v<T> && sizeof( T ) > branchless_size ) {
+    if constexpr ( std::is_trivially_copyable_v<T> && sizeof( T ) > medium_size ) {
         if ( out - last < last - first ) {
             constexpr std::size_t block{ block_step_size<T> };
             while ( static_cast<std::size_t>( last - first ) >= block ) {
