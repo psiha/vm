@@ -142,14 +142,27 @@ namespace psi::vm::detail::stable_merge
 {
 //------------------------------------------------------------------------------
 
-// The run length ratio (long to short) from which a buffered merge gallops
-// and below which it uses the loop without data dependent branches. On random
-// keys galloping started to win between ratios of 8 and 24, depending on the
-// key size and on whether the comparator was inlined. The branch free loop
-// stopped winning near a ratio of 3, and it lost to the plain loop for
-// elements of 16 bytes and more.
-inline constexpr std::size_t gallop_ratio    { 16 };
-inline constexpr std::size_t branchless_ratio{  3 };
+// The run length ratio (long to short) from which a buffered merge of
+// elements of up to branchless_size gallops; merges with a comparator that
+// calls (see calls_to_compare) gallop from call_gallop_ratio. Below
+// branchless_ratio the merge uses the loop without data dependent branches,
+// and between the two the plain loop. A gallop saves comparisons but
+// mispredicts several branches, which costs more than the comparisons of an
+// inlined comparator of small keys. Galloping from a ratio of 16, merges of
+// 1e6 random 4 byte keys with new runs of 2% to 5% (ratios 19 to 49) took up
+// to 1.9 times the time of Boost.Move with GCC and MSVC, and with a buffer of
+// half the new run also with Clang (Zen 5, Emerald Rapids, Neoverse V2, Arrow
+// Lake); with the plain loop they took 0.4 to 1.0 times. Up to a ratio of 96
+// the plain loop was faster with GCC, MSVC and Clang on Intel, by up to 1.5
+// times. Clang on Zen 5 and Neoverse V2 galloped faster from a ratio of about
+// 48, but there both loops took well below the time of Boost.Move, except
+// with a buffer of half the new run on Neoverse V2 (1.14 times with the plain
+// loop at a ratio of 66, 0.86 galloping). The branch free loop stopped winning
+// near a ratio of 3, and it lost to the plain loop for elements of 16 bytes
+// and more.
+inline constexpr std::size_t gallop_ratio     { 96 };
+inline constexpr std::size_t call_gallop_ratio{ 48 };
+inline constexpr std::size_t branchless_ratio {  3 };
 inline constexpr std::size_t branchless_size {  8 };
 // On AArch64 the loop without data dependent branches also merges runs of
 // similar lengths of larger elements: with the plain loops, merges of 1e4 to
@@ -170,7 +183,7 @@ inline constexpr std::size_t both_ends_ratio {  3 };
 // element of such a merge costs a copy of many bytes, so a comparison that
 // galloping saves is worth little, while each gallop costs about three more
 // branch mispredictions than the plain loop and reads the long run out of
-// order. Galloping from gallop_ratio, merges of 64 byte elements took up to
+// order. Galloping from a ratio of 16, merges of 64 byte elements took up to
 // 1.45 times the time of the plain loop at ratios from 32 to 512 in the
 // caches (Arrow Lake) and up to 1.8 times the time of Boost.Move out of them
 // (Zen 5), and merges of 16 byte elements up to 1.7 times the time of the
@@ -207,10 +220,12 @@ inline constexpr std::size_t gallop_ratio_of
 // pointer to a function, or a class that says so with a static member
 // compares_through_a_call (psi::vm::erased_ref_predicate does). A comparison
 // then costs more than the moves that galloping saves, so such merges gallop
-// from gallop_ratio for elements of every size. Through a function pointer,
-// merges of 1e6 16 byte elements with a 1% new run and a buffer of half of it
-// took 1.3 times the time of Boost.Move on Zen 5 with the plain loop, and 0.4
-// galloping. (The loops without data dependent branches stay: for runs of
+// from call_gallop_ratio for elements of every size. Through a function
+// pointer, merges of 1e6 16 byte elements with a 1% new run and a buffer of
+// half of it took 1.3 times the time of Boost.Move on Zen 5 with the plain
+// loop, and 0.4 galloping. With a 5% new run they took up to 1.4 times
+// galloping from a ratio of 16 (Emerald Rapids, Arrow Lake), and 0.86 to 1.0
+// from 48. (The loops without data dependent branches stay: for runs of
 // similar lengths they were still up to twice as fast as the plain loop
 // through a call.) Other comparators with state, such as the lambda that holds
 // a reference to a comparator that is too large to pass by value, are
@@ -221,7 +236,7 @@ inline constexpr std::size_t gallop_ratio_of
 template <typename Comparator>
 inline constexpr bool calls_to_compare{ std::is_pointer_v<Comparator> || requires { requires Comparator::compares_through_a_call; } };
 template <typename T, typename Comparator>
-inline constexpr std::size_t gallop_ratio_for{ calls_to_compare<Comparator> ? gallop_ratio : gallop_ratio_of<T> };
+inline constexpr std::size_t gallop_ratio_for{ calls_to_compare<Comparator> ? call_gallop_ratio : gallop_ratio_of<T> };
 template <typename T>
 inline constexpr std::size_t block_step_size{ std::max<std::size_t>( 2, block_step_bytes / sizeof( T ) ) };
 // The exponential search of a gallop doubles its stride up to this many bytes
@@ -1438,7 +1453,7 @@ PSI_VM_DETAIL_MERGE_NOINLINE void block_merge( T * const first, T * const middle
     std::size_t const ratio { std::max( leftSize, rightSize ) / std::min( leftSize, rightSize ) };
     std::ptrdiff_t const chunk{ run_chunk( ratio ) };
     // Larger elements gallop from a higher ratio here too (see
-    // medium_gallop_ratio): galloping from gallop_ratio, merges of 1e6 64 byte
+    // medium_gallop_ratio): galloping from a ratio of 16, merges of 1e6 64 byte
     // elements with a 1% new run and a buffer of sqrt(n) took 1.4 times the
     // time of Boost.Move on Neoverse V2 and 1.2 on Zen 5, against 1.05 and
     // 1.1 with the single steps.
@@ -1575,7 +1590,7 @@ void merge( T * first, T * middle, T * last, Comparator & comp, T * const buffer
         }
         auto const shorter{ std::min( left, right ) };
         bool const floating{ sizeof( T ) <= branchless_size
-            ? shorter <= bufferSize * floating_ratio && std::max( left, right ) < shorter * gallop_ratio
+            ? shorter <= bufferSize * floating_ratio && std::max( left, right ) < shorter * gallop_ratio_for<T, Comparator>
             : shorter <= bufferSize * floating_ratio_large };
         if ( bufferSize >= floating_min_buffer && floating ) {
             if ( right <= left ) merge_right_floating( first, middle, last, comp, buffer, bufferSize );
