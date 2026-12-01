@@ -65,9 +65,6 @@
 ///     used for example by the merges of Igor van den Hoven's quadsort
 ///     (https://github.com/scandum/quadsort, The Unlicense). The merge from
 ///     both ends at once follows the bidirectional (parity) merge of quadsort.
-///   * The binary search without branches: P.-V. Khuong and P. Morin, "Array
-///     layouts for comparison-based searching", ACM Journal of Experimental
-///     Algorithmics 22, 2017.
 ///   * The interface (raw scratch storage of any size) and the small stack
 ///     buffer for callers with little scratch storage: Boost.Move's
 ///     adaptive_merge by Ion Gaztanaga (https://github.com/boostorg/move, Boost
@@ -294,28 +291,6 @@ void prefetch_range( T const * const first, T const * const last ) noexcept
         prefetch( begin + offset );
 }
 
-// The first position p in [first, last) for which comp( *p, key ) does not
-// hold or, when upper, for which comp( key, *p ) holds. The search makes the
-// same number of steps for every key, and each step selects the next half by
-// a conditional move instead of a branch: a branching binary search over a
-// range in the cache mispredicts about every second step. The window
-// [base, base + size] always holds the result.
-template <bool upper, typename T, typename Comparator>
-T * bound( T * const first, T * const last, T const & key, Comparator & comp ) noexcept
-{
-    auto size{ static_cast<std::size_t>( last - first ) };
-    if ( !size )
-        return first;
-    auto const before{ [ & ]( T const & x ) noexcept { return upper ? !comp( key, x ) : comp( x, key ); } };
-    T * base{ first };
-    while ( size > 1 ) {
-        std::size_t const half{ size / 2 };
-        base  = PSI_VM_DETAIL_MERGE_UNPREDICTABLE( before( base[ half ] ) ) ? base + half : base;
-        size -= half;
-    }
-    return base + before( *base );
-}
-
 template <typename T>
 inline constexpr std::size_t gallop_max_stride{ std::max<std::size_t>( 1, gallop_stride_bytes / sizeof( T ) ) };
 
@@ -335,7 +310,8 @@ T * gallop( T * const first, T * const last, T const & key, Comparator & comp ) 
     }
     hi = std::min( hi, size );
     prefetch_range( first + lo, first + hi );
-    return bound<upper>( first + lo, first + hi, key, comp );
+    if constexpr ( upper ) return std::upper_bound( first + lo, first + hi, key, comp );
+    else                   return std::lower_bound( first + lo, first + hi, key, comp );
 }
 
 // The first position p in [first, last) for which comp( key, *p ) holds or,
@@ -355,7 +331,8 @@ T * gallop_back( T * const first, T * const last, T const & key, Comparator & co
     }
     hi = std::min( hi, size );
     prefetch_range( last - hi, last - lo );
-    return bound<upper>( last - hi, last - lo, key, comp );
+    if constexpr ( upper ) return std::upper_bound( last - hi, last - lo, key, comp );
+    else                   return std::lower_bound( last - hi, last - lo, key, comp );
 }
 
 // Swaps [first, last) with the range at other. Trivially copyable elements
@@ -764,12 +741,12 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_both_buffered( T * const first, T * const 
     // At most one of the runs has one element left.
     if ( left != leftEnd && right != rightEnd ) {
         if ( leftEnd - left == 1 ) {
-            T * const rightRun{ bound<false>( right, rightEnd, *left, comp ) };
+            T * const rightRun{ std::lower_bound( right, rightEnd, *left, comp ) };
             out    = std::move( right, rightRun, out );
             *out++ = std::move( *left++ );
             right  = rightRun;
         } else {
-            T * const leftRun{ bound<true>( left, leftEnd, *right, comp ) };
+            T * const leftRun{ std::upper_bound( left, leftEnd, *right, comp ) };
             out    = std::move( left, leftRun, out );
             *out++ = std::move( *right++ );
             left   = leftRun;
