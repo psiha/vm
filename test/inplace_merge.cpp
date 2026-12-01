@@ -237,6 +237,33 @@ TEST( inplace_merge, block_merge_non_trivially_copyable_keys )
     EXPECT_EQ( tracked_key::live, 0 );
 }
 
+// The merges with a floating run: the shorter run one to four times as long as
+// the scratch storage, called directly. The ring of the scratch storage wraps
+// around, and the elements in place move down to the other run (or up), many
+// times with the smaller buffers.
+template <typename T>
+void check_floating_merge()
+{
+    std::mt19937 rng{ 7 };
+    constexpr std::pair<std::size_t, std::size_t> sizes[]{ { 1000, 1000 }, { 3000, 500 }, { 500, 3000 }, { 20000, 400 }, { 400, 20000 }, { 2000, 1900 } };
+    for ( auto const shape : { pattern::random, pattern::few_keys, pattern::all_equal, pattern::right_after_left, pattern::right_before_left, pattern::clustered, pattern::alternating } ) {
+        for ( auto const [ leftSize, rightSize ] : sizes ) {
+            std::size_t const shorter{ std::min( leftSize, rightSize ) };
+            for ( std::size_t const bufferSize : { shorter / 4 + 1, shorter / 3, shorter / 2, shorter / 2 + 1, shorter - 1 } )
+                check_merge<T, comparator_erasure::never, true>( make_keys( shape, leftSize, rightSize, rng ), leftSize, bufferSize );
+        }
+    }
+}
+
+TEST( inplace_merge, floating_merge_small_keys     ) { check_floating_merge<small_key    >(); }
+TEST( inplace_merge, floating_merge_wide_keys      ) { check_floating_merge<wide_key     >(); }
+TEST( inplace_merge, floating_merge_move_only_keys ) { check_floating_merge<move_only_key>(); }
+TEST( inplace_merge, floating_merge_non_trivially_copyable_keys )
+{
+    check_floating_merge<tracked_key>();
+    EXPECT_EQ( tracked_key::live, 0 );
+}
+
 // Random block merges with every density of equal keys, from all keys equal
 // to all keys distinct.
 TEST( inplace_merge, block_merge_random_differential )

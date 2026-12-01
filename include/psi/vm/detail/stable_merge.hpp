@@ -27,26 +27,30 @@
 ///     runs stay long.
 ///   * Elements of one run that go after (or before) the whole other run pass
 ///     it in one rotation when there are many of them.
-///   * Two runs that are both at least twice as long as the scratch storage
-///     (or the stack buffer), or 1.75 times for runs of similar lengths, use
-///     a block merge. Both runs are cut into blocks as long as the scratch
-///     storage, the blocks take their places in the order of their first
-///     elements, and each block is merged on the way with the elements in
-///     front of it that are not in place yet, through the scratch storage, by
-///     single steps and by galloping over runs. Each element moves two to
-///     three times. An array on the stack records the
-///     order of the blocks that wait for their place, so the merge needs no
-///     comparisons to find the next block and borrows no elements from the
-///     runs.
+///   * A shorter run of up to twice as many elements as the scratch storage
+///     holds (four times for elements larger than 8 bytes) is merged with a
+///     floating run. The merge runs as if the shorter run were in the scratch
+///     storage: the scratch storage holds, in a ring, the elements of the
+///     shorter run that the output needs out of the way, the others wait in
+///     place and move along in one piece when the ring is full. Each element
+///     of the longer run moves once.
+///   * Longer runs use a block merge. Both runs are cut into blocks as long as
+///     the scratch storage, the blocks take their places in the order of their
+///     first elements, and each block is merged on the way with the elements
+///     in front of it that are not in place yet, through the scratch storage,
+///     by single steps and by galloping over runs. Each element moves two to
+///     three times. An array on the stack records the order of the blocks that
+///     wait for their place, so the merge needs no comparisons to find the
+///     next block and borrows no elements from the runs.
 ///   * Other larger runs are split by binary search and rotated into two
 ///     independent smaller merges until each fits one of the cases above. A
 ///     rotation moves its shorter side through the scratch storage when that
 ///     fits and swaps equal blocks otherwise.
 /// For a short run of m elements merged into a long run of n elements the merge
 /// makes O(m log(n/m + 1)) comparisons. It moves O(n + m) elements when the
-/// shorter run fits the scratch storage of s elements or the block merge
-/// applies (to a left run of up to 4096 s elements), and O((n + m) log(m / s))
-/// elements otherwise.
+/// shorter run fits the scratch storage of s elements, the floating run or the
+/// block merge applies (to a left run of up to 4096 s elements), and
+/// O((n + m) log(m / s)) elements otherwise.
 ///
 /// Sources of the techniques. Only ideas and published descriptions were used;
 /// no code was copied from any of them:
@@ -213,26 +217,31 @@ inline constexpr std::size_t gallop_stride_bytes{ 4096 };
 // shorter run until the pieces fit, so a larger buffer saves passes over the
 // data: 16 KiB instead of 4 KiB made such merges 15 to 50% faster.
 inline constexpr std::size_t stack_buffer_bytes{ 16384 };
-// A merge of two runs that are both at least block_merge_ratio times longer
-// than the buffer uses the block merge, when the buffer holds at least
+// A shorter run of up to floating_ratio times as many elements as the buffer
+// holds (floating_ratio_large for elements larger than branchless_size) is
+// merged with a floating run (see merge_right_floating) when the buffer holds
+// at least floating_min_buffer elements. Against the block merge and the
+// merge by rotations that it replaced, it took 0.6 to 0.75 of the time with a
+// buffer of half the shorter run (64 byte elements, 1e5 and 1e6 random keys,
+// 1% to 50% new runs; Zen 5 and Emerald Rapids), where those took up to 1.45
+// times the time of Boost.Move. It moves each element of the longer run once
+// and some elements of the shorter run many times, more of them the shorter
+// the buffer: with a shorter run of 3 to 4 buffers, the floating run took 0.7
+// to 0.8 of the time of the block merge for 16 and 64 byte elements, while
+// for 4 byte elements it made a merge of 1e7 elements with a 0.1% new run 1.25
+// times slower on Zen 5. Elements of up to branchless_size also keep the block
+// merge for runs skewed enough to gallop: with a 1% new run in 1e7 elements
+// and a buffer of half of it, the floating run took 1.46 times the time of the
+// block merge on Zen 5 with Clang.
+inline constexpr std::size_t floating_ratio      { 2 };
+inline constexpr std::size_t floating_ratio_large{ 4 };
+inline constexpr std::size_t floating_min_buffer { 16 };
+// Longer runs use the block merge when the buffer holds at least
 // block_merge_min_buffer elements and the left run makes at most max_blocks
-// blocks. With the shorter run 1.25 to 8 times as long as the buffer, the
-// merge by rotations was up to 1.4 times faster below a ratio of 2; from 2 on
-// the block merge took 0.35 to 1.1 times the time of the merge by rotations,
-// and with still less buffer it was up to 4 times faster. The block order
-// takes 4 bytes of stack per block, 16 KiB for 4096 blocks, which cover a left
-// run of up to 1M elements of 64 bytes with the stack buffer alone.
-// Runs of similar lengths (the longer one less than block_merge_similar_runs
-// times the shorter one) use the block merge from block_merge_similar_ratio
-// (in quarters: 1.75) times the buffer. With the shorter run just under twice
-// as long as the buffer, such merges took 0.72 to 0.96 times the time of the
-// merge by rotations (16 and 64 byte elements, random, clustered and run
-// structured keys; Zen 5, Emerald Rapids and Arrow Lake, GCC, Clang and
-// MSVC). With skewed runs (a ratio of 9) the block merge was 5% slower on
-// Zen 5 and 10% faster on Emerald Rapids, so those keep the threshold of 2.
-inline constexpr std::size_t block_merge_ratio         {    2 };
-inline constexpr std::size_t block_merge_similar_runs  {    4 };
-inline constexpr std::size_t block_merge_similar_ratio4{    7 };
+// blocks. With still less buffer it was up to 4 times faster than the merge
+// by rotations. The block order takes 4 bytes of stack per block, 16 KiB for
+// 4096 blocks, which cover a left run of up to 1M elements of 64 bytes with
+// the stack buffer alone.
 inline constexpr std::size_t block_merge_min_buffer    {   16 };
 inline constexpr std::size_t max_blocks                { 4096 };
 // The block merge gallops after at most this many single steps of a merge
@@ -804,6 +813,383 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_right_buffered( T * const first, T * const
     std::destroy( buffer, bufferEnd );
 }
 
+// The positions of a merge loop with a budget of n more steps.
+template <typename T>
+struct budget_positions { T * left; T * right; T * out; std::size_t n; };
+
+// Galloping over runs within a budget of steps of the loops below: both sides
+// in turn, while each pair of gallops moves at least a chunk of elements. A
+// separate function for the reason given at positions.
+template <typename T, typename Comparator>
+budget_positions<T> gallop_runs_backwards( T * left, T * right, T * out, std::size_t n, Comparator & comp, std::ptrdiff_t const chunk ) noexcept
+{
+    for ( ;; ) {
+        T * const leftBegin{ gallop_back<true>( left - n, left, right[ -1 ], comp ) };
+        auto moved{ left - leftBegin };
+        out  = std::move_backward( leftBegin, left, out );
+        left = leftBegin;
+        n   -= static_cast<std::size_t>( moved );
+        if ( !n )
+            break;
+        T * const rightBegin{ gallop_back<false>( right - n, right, left[ -1 ], comp ) };
+        moved += right - rightBegin;
+        n     -= static_cast<std::size_t>( right - rightBegin );
+        out    = std::move_backward( rightBegin, right, out );
+        right  = rightBegin;
+        if ( !n || moved < chunk )
+            break;
+    }
+    return { left, right, out, n };
+}
+
+template <typename T, typename Comparator>
+budget_positions<T> gallop_runs_forwards( T * left, T * right, T * out, std::size_t n, Comparator & comp, std::ptrdiff_t const chunk ) noexcept
+{
+    for ( ;; ) {
+        T * const rightEnd{ gallop<false>( right, right + n, *left, comp ) };
+        auto moved{ rightEnd - right };
+        out   = std::move( right, rightEnd, out );
+        right = rightEnd;
+        n    -= static_cast<std::size_t>( moved );
+        if ( !n )
+            break;
+        T * const leftEnd{ gallop<true>( left, left + n, *right, comp ) };
+        moved += leftEnd - left;
+        n     -= static_cast<std::size_t>( leftEnd - left );
+        out    = std::move( left, leftEnd, out );
+        left   = leftEnd;
+        if ( !n || moved < chunk )
+            break;
+    }
+    return { left, right, out, n };
+}
+
+// n steps of a backward merge of [.., left) and [.., right) into the range
+// that ends at out, where neither run runs out within the n steps. The loops
+// are those of the buffered merges, bounded by the output position instead of
+// the end of the left run, and gallop over runs the same way (see run_chunk).
+template <typename T, typename Comparator>
+PSI_VM_DETAIL_MERGE_INLINE positions<T> steps_backwards( T * left, T * right, T * out, std::size_t const n, Comparator & comp, merge_loop const loop, std::ptrdiff_t const chunk ) noexcept
+{
+    T * const stop{ out - n };
+    if ( loop == merge_loop::gallop ) {
+        while ( out != stop ) {
+            T * const leftBegin{ gallop_back<true>( left - ( out - stop ), left, right[ -1 ], comp ) };
+            out  = std::move_backward( leftBegin, left, out );
+            left = leftBegin;
+            if ( out != stop )
+                *--out = std::move( *--right );
+        }
+    } else if ( loop == merge_loop::branchless ) {
+        while ( out != stop ) {
+            auto const steps{ std::min( out - stop, chunk ) };
+            T * const chunkLeft{ left };
+            for ( auto i{ steps }; i; --i ) {
+                bool const takeLeft{ comp( right[ -1 ], left[ -1 ] ) };
+                T * const source{ PSI_VM_DETAIL_MERGE_UNPREDICTABLE( takeLeft ) ? left - 1 : right - 1 };
+                left  -= takeLeft;
+                right -= !takeLeft;
+                *--out = std::move( *source );
+            }
+            if ( out != stop && steps == chunk && ( chunkLeft - left == chunk || left == chunkLeft ) ) {
+                auto const q{ gallop_runs_backwards( left, right, out, static_cast<std::size_t>( out - stop ), comp, chunk ) };
+                left = q.left; right = q.right; out = q.out;
+            }
+        }
+    } else if ( !gallops_over_runs<T> && loop == merge_loop::similar ) {
+        for ( ;; ) {
+            if ( comp( right[ -1 ], left[ -1 ] ) ) {
+                *--out = std::move( *--left );
+                if ( out == stop )
+                    break;
+            } else {
+                *--out = std::move( *--right );
+                if ( out == stop )
+                    break;
+            }
+        }
+    } else if constexpr ( !gallops_over_runs<T> ) {
+        while ( out != stop ) {
+            while ( comp( right[ -1 ], left[ -1 ] ) ) {
+                *--out = std::move( *--left );
+                if ( out == stop )
+                    break;
+            }
+            if ( out == stop )
+                break;
+            *--out = std::move( *--right );
+        }
+    } else {
+        T * runStart{ left };
+        while ( out != stop ) {
+            if ( comp( right[ -1 ], left[ -1 ] ) ) [[ likely ]] {
+                *--out = std::move( *--left );
+            } else if ( runStart - left < chunk ) [[ likely ]] {
+                *--out = std::move( *--right );
+                runStart = left;
+            } else {
+                auto const q{ gallop_runs_backwards( left, right, out, static_cast<std::size_t>( out - stop ), comp, chunk ) };
+                left = q.left; right = q.right; out = q.out;
+                runStart = left;
+            }
+        }
+    }
+    return { left, right, out };
+}
+
+// n steps of a forward merge of [left, ..) and [right, ..) into out, where
+// neither run runs out within the n steps.
+template <typename T, typename Comparator>
+PSI_VM_DETAIL_MERGE_INLINE positions<T> steps_forwards( T * left, T * right, T * out, std::size_t const n, Comparator & comp, merge_loop const loop, std::ptrdiff_t const chunk ) noexcept
+{
+    T * const stop{ out + n };
+    if ( loop == merge_loop::gallop ) {
+        while ( out != stop ) {
+            T * const rightEnd{ gallop<false>( right, right + ( stop - out ), *left, comp ) };
+            out   = std::move( right, rightEnd, out );
+            right = rightEnd;
+            if ( out != stop )
+                *out++ = std::move( *left++ );
+        }
+    } else if ( loop == merge_loop::branchless ) {
+        while ( out != stop ) {
+            auto const steps{ std::min( stop - out, chunk ) };
+            T * const chunkRight{ right };
+            for ( auto i{ steps }; i; --i ) {
+                bool const takeRight{ comp( *right, *left ) };
+                T * const source{ PSI_VM_DETAIL_MERGE_UNPREDICTABLE( takeRight ) ? right : left };
+                right += takeRight;
+                left  += !takeRight;
+                *out++ = std::move( *source );
+            }
+            if ( out != stop && steps == chunk && ( right - chunkRight == chunk || right == chunkRight ) ) {
+                auto const q{ gallop_runs_forwards( left, right, out, static_cast<std::size_t>( stop - out ), comp, chunk ) };
+                left = q.left; right = q.right; out = q.out;
+            }
+        }
+    } else if ( !gallops_over_runs<T> && loop == merge_loop::similar ) {
+        for ( ;; ) {
+            if ( comp( *right, *left ) ) {
+                *out++ = std::move( *right++ );
+                if ( out == stop )
+                    break;
+            } else {
+                *out++ = std::move( *left++ );
+                if ( out == stop )
+                    break;
+            }
+        }
+    } else if constexpr ( !gallops_over_runs<T> ) {
+        while ( out != stop ) {
+            while ( comp( *right, *left ) ) {
+                *out++ = std::move( *right++ );
+                if ( out == stop )
+                    break;
+            }
+            if ( out == stop )
+                break;
+            *out++ = std::move( *left++ );
+        }
+    } else {
+        T * runStart{ right };
+        while ( out != stop ) {
+            if ( comp( *right, *left ) ) [[ likely ]] {
+                *out++ = std::move( *right++ );
+            } else if ( right - runStart < chunk ) [[ likely ]] {
+                *out++ = std::move( *left++ );
+                runStart = right;
+            } else {
+                auto const q{ gallop_runs_forwards( left, right, out, static_cast<std::size_t>( stop - out ), comp, chunk ) };
+                left = q.left; right = q.right; out = q.out;
+                runStart = right;
+            }
+        }
+    }
+    return { left, right, out };
+}
+
+// The merges with a floating run, for a shorter run that is longer than the
+// buffer but not much longer. Backwards (the right run is the shorter one):
+// the merge fills [o, last) from the back as the buffered merge does, and the
+// buffer holds the greatest elements of the right run that are not merged
+// yet, in a ring. The other elements of the right run wait in place, in
+// [p, p + x), anywhere between the rest of the left run, [first, l), and o.
+// Before a step that takes an element from the left run or from the ring
+// needs a free place in front of o, the greatest elements in place move to the
+// front of the ring; when the ring is full, the elements in place move down to
+// the rest of the left run, which frees as many places as the ring holds. Each
+// left element thus moves once, as in a merge with a buffer as long as the
+// right run, and each right element at most twice, plus the moves down. With
+// runs of similar lengths and a buffer of half the shorter run, the ring
+// holds what is needed and almost nothing moves down.
+// A round of the merge loop makes as many steps as there are free places, and
+// a chunk of the round makes as many steps as the shorter of the two inputs
+// has elements, so that the chunk needs no bounds checks.
+template <typename T, typename Comparator>
+PSI_VM_DETAIL_MERGE_NOINLINE void merge_right_floating( T * const first, T * const middle, T * const last, Comparator & comp, T * const buffer, std::size_t const capacity ) noexcept
+{
+    auto const ratio{ static_cast<std::size_t>( middle - first ) / static_cast<std::size_t>( last - middle ) };
+    merge_loop     const loop { loop_of<T>( ratio ) };
+    std::ptrdiff_t const chunk{ run_chunk( ratio ) };
+    // The ring holds the slots [head, head + count) modulo capacity. Slots
+    // fill downwards from the end of the buffer, so [capacity - built,
+    // capacity) hold objects and the slots below are raw storage.
+    std::size_t head { 0 };
+    std::size_t count{ 0 };
+    std::size_t built{ 0 };
+    T * l{ middle };
+    T * p{ middle };
+    auto x{ static_cast<std::size_t>( last - middle ) };
+    T * o{ last };
+    auto const push{ [ & ]( std::size_t n ) noexcept {
+        x -= n;
+        T * source{ p + x + n };
+        while ( n ) {
+            std::size_t const end  { head ? head : capacity };
+            std::size_t const piece{ std::min( n, end ) };
+            std::size_t const begin{ end - piece };
+            std::size_t const raw  { capacity - built };
+            if ( begin < raw ) {
+                std::size_t const rawEnd{ std::min( end, raw ) };
+                std::uninitialized_move( source - piece, source - piece + ( rawEnd - begin ), buffer + begin );
+                std::move( source - piece + ( rawEnd - begin ), source, buffer + rawEnd );
+                built = capacity - begin;
+            } else {
+                std::move( source - piece, source, buffer + begin );
+            }
+            source -= piece;
+            n      -= piece;
+            count  += piece;
+            head    = begin;
+        }
+    } };
+    for ( ;; ) {
+        if ( x && ( !count || o == p + x ) ) {
+            if ( count < capacity ) {
+                push( std::min( capacity - count, x ) );
+            } else {
+                std::move( p, p + x, l );
+                p = l;
+            }
+        }
+        if ( !count )
+            break;
+        // the back of the ring: the greatest elements, contiguous
+        std::size_t end{ head + count };
+        if ( end > capacity )
+            end -= capacity;
+        T * const ringBegin{ buffer + ( end - std::min( end, count ) ) };
+        T * const ringEnd  { buffer + end };
+        T *       r        { ringEnd };
+        auto steps{ x ? static_cast<std::size_t>( o - ( p + x ) ) : static_cast<std::size_t>( -1 ) };
+        while ( steps && l != first && r != ringBegin ) {
+            auto const n{ std::min( { steps, static_cast<std::size_t>( l - first ), static_cast<std::size_t>( r - ringBegin ) } ) };
+            steps -= n;
+            auto const q{ steps_backwards( l, r, o, n, comp, loop, chunk ) };
+            l = q.left; r = q.right; o = q.out;
+        }
+        count -= static_cast<std::size_t>( ringEnd - r );
+        if ( l == first ) {
+            // The rest of the right run goes in front: the elements in place,
+            // then the ring.
+            T * out{ p == first ? first + x : std::move( p, p + x, first ) };
+            while ( count ) {
+                std::size_t const piece{ std::min( count, capacity - head ) };
+                out    = std::move( buffer + head, buffer + head + piece, out );
+                count -= piece;
+                head   = head + piece == capacity ? 0 : head + piece;
+            }
+            break;
+        }
+    }
+    std::destroy( buffer + ( capacity - built ), buffer + capacity );
+}
+
+// Forwards (the left run is the shorter one), the mirror image: the merge
+// fills [first, o) from the front, the ring holds the least elements of the
+// left run that are not merged yet, the other ones wait in place in [p, p + x)
+// between o and the rest of the right run, [r, last), and move up to the
+// right run when the ring is full.
+template <typename T, typename Comparator>
+PSI_VM_DETAIL_MERGE_NOINLINE void merge_left_floating( T * const first, T * const middle, T * const last, Comparator & comp, T * const buffer, std::size_t const capacity ) noexcept
+{
+    auto const ratio{ static_cast<std::size_t>( last - middle ) / static_cast<std::size_t>( middle - first ) };
+    merge_loop     const loop { loop_of<T>( ratio ) };
+    std::ptrdiff_t const chunk{ run_chunk( ratio ) };
+    // The ring holds the slots [head, head + count) modulo capacity. Slots
+    // fill upwards from the start of the buffer, so [0, built) hold objects.
+    std::size_t head { 0 };
+    std::size_t count{ 0 };
+    std::size_t built{ 0 };
+    T * r{ middle };
+    T * p{ first };
+    auto x{ static_cast<std::size_t>( middle - first ) };
+    T * o{ first };
+    auto const push{ [ & ]( std::size_t n ) noexcept {
+        T * source{ p };
+        p += n;
+        x -= n;
+        while ( n ) {
+            std::size_t begin{ head + count };
+            if ( begin >= capacity )
+                begin -= capacity;
+            std::size_t const piece{ std::min( n, capacity - begin ) };
+            if ( begin + piece > built ) {
+                std::size_t const rawBegin{ std::max( begin, built ) };
+                std::move( source, source + ( rawBegin - begin ), buffer + begin );
+                std::uninitialized_move( source + ( rawBegin - begin ), source + piece, buffer + rawBegin );
+                built = begin + piece;
+            } else {
+                std::move( source, source + piece, buffer + begin );
+            }
+            source += piece;
+            n      -= piece;
+            count  += piece;
+        }
+    } };
+    for ( ;; ) {
+        if ( x && ( !count || o == p ) ) {
+            if ( count < capacity ) {
+                push( std::min( capacity - count, x ) );
+            } else {
+                std::move_backward( p, p + x, r );
+                p = r - x;
+            }
+        }
+        if ( !count )
+            break;
+        // the front of the ring: the least elements, contiguous
+        T * const ringEnd{ buffer + head + std::min( count, capacity - head ) };
+        T *       left   { buffer + head };
+        auto steps{ x ? static_cast<std::size_t>( p - o ) : static_cast<std::size_t>( -1 ) };
+        while ( steps && r != last && left != ringEnd ) {
+            auto const n{ std::min( { steps, static_cast<std::size_t>( last - r ), static_cast<std::size_t>( ringEnd - left ) } ) };
+            steps -= n;
+            auto const q{ steps_forwards( left, r, o, n, comp, loop, chunk ) };
+            left = q.left; r = q.right; o = q.out;
+        }
+        auto const taken{ static_cast<std::size_t>( left - ( buffer + head ) ) };
+        count -= taken;
+        head  += taken;
+        if ( head == capacity )
+            head = 0;
+        if ( r == last ) {
+            // The rest of the left run goes behind: the ring, then the
+            // elements in place.
+            if ( p + x != last )
+                std::move_backward( p, p + x, last );
+            while ( count ) {
+                std::size_t const piece{ std::min( count, capacity - head ) };
+                o      = std::move( buffer + head, buffer + head + piece, o );
+                count -= piece;
+                head   = head + piece == capacity ? 0 : head + piece;
+            }
+            break;
+        }
+    }
+    std::destroy( buffer, buffer + built );
+}
+
 inline bool similar_runs( std::size_t const a, std::size_t const b ) noexcept
 {
     return std::max( a, b ) < std::min( a, b ) * both_ends_ratio;
@@ -1168,10 +1554,17 @@ void merge( T * first, T * middle, T * last, Comparator & comp, T * const buffer
                 continue;
             }
         }
+        auto const shorter{ std::min( left, right ) };
+        bool const floating{ sizeof( T ) <= branchless_size
+            ? shorter <= bufferSize * floating_ratio && std::max( left, right ) < shorter * gallop_ratio
+            : shorter <= bufferSize * floating_ratio_large };
+        if ( bufferSize >= floating_min_buffer && floating ) {
+            if ( right <= left ) merge_right_floating( first, middle, last, comp, buffer, bufferSize );
+            else                 merge_left_floating ( first, middle, last, comp, buffer, bufferSize );
+            return;
+        }
         std::size_t const blockSize{ block_length<T>( bufferSize ) };
-        auto        const shorter  { std::min( left, right ) };
-        auto        const quarters { std::max( left, right ) < shorter * block_merge_similar_runs ? block_merge_similar_ratio4 : 4 * block_merge_ratio };
-        if ( bufferSize >= block_merge_min_buffer && 4 * shorter >= bufferSize * quarters && left <= blockSize * max_blocks ) {
+        if ( bufferSize >= block_merge_min_buffer && left <= blockSize * max_blocks ) {
             block_merge( first, middle, last, comp, buffer, blockSize );
             return;
         }
