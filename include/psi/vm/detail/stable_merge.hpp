@@ -59,7 +59,10 @@
 ///     Cornell University technical report TR 81-452, 1981.
 ///   * The merge loop without data dependent branches: a common technique,
 ///     used for example by the merges of Igor van den Hoven's quadsort
-///     (https://github.com/scandum/quadsort).
+///     (https://github.com/scandum/quadsort, The Unlicense).
+///   * The binary search without branches: P.-V. Khuong and P. Morin, "Array
+///     layouts for comparison-based searching", ACM Journal of Experimental
+///     Algorithmics 22, 2017.
 ///   * The interface (raw scratch storage of any size) and the small stack
 ///     buffer for callers with little scratch storage: Boost.Move's
 ///     adaptive_merge by Ion Gaztanaga (https://github.com/boostorg/move, Boost
@@ -113,6 +116,16 @@
     // which made small merges 15% slower. Clang inlines them on its own.
 #   define PSI_VM_DETAIL_MERGE_NOINLINE [[ gnu::noinline ]]
 #   define PSI_VM_DETAIL_MERGE_INLINE   [[ gnu::always_inline ]] inline
+#endif
+// Marks the condition of a select in a merge loop without data dependent
+// branches as unpredictable. Clang otherwise turns a select of the source
+// element into a branch in some contexts (its conversion of conditional moves
+// that feed a load), which mispredicted every second element of a random
+// merge and made it 2.5 times slower.
+#if defined( __clang__ )
+#   define PSI_VM_DETAIL_MERGE_UNPREDICTABLE( condition ) __builtin_unpredictable( condition )
+#else
+#   define PSI_VM_DETAIL_MERGE_UNPREDICTABLE( condition ) ( condition )
 #endif
 //------------------------------------------------------------------------------
 namespace psi::vm::detail::stable_merge
@@ -243,6 +256,28 @@ void prefetch_range( T const * const first, T const * const last ) noexcept
         prefetch( begin + offset );
 }
 
+// The first position p in [first, last) for which comp( *p, key ) does not
+// hold or, when upper, for which comp( key, *p ) holds. The search makes the
+// same number of steps for every key, and each step selects the next half by
+// a conditional move instead of a branch: a branching binary search over a
+// range in the cache mispredicts about every second step. The window
+// [base, base + size] always holds the result.
+template <bool upper, typename T, typename Comparator>
+T * bound( T * const first, T * const last, T const & key, Comparator & comp ) noexcept
+{
+    auto size{ static_cast<std::size_t>( last - first ) };
+    if ( !size )
+        return first;
+    auto const before{ [ & ]( T const & x ) noexcept { return upper ? !comp( key, x ) : comp( x, key ); } };
+    T * base{ first };
+    while ( size > 1 ) {
+        std::size_t const half{ size / 2 };
+        base  = PSI_VM_DETAIL_MERGE_UNPREDICTABLE( before( base[ half ] ) ) ? base + half : base;
+        size -= half;
+    }
+    return base + before( *base );
+}
+
 template <typename T>
 inline constexpr std::size_t gallop_max_stride{ std::max<std::size_t>( 1, gallop_stride_bytes / sizeof( T ) ) };
 
@@ -262,8 +297,7 @@ T * gallop( T * const first, T * const last, T const & key, Comparator & comp ) 
     }
     hi = std::min( hi, size );
     prefetch_range( first + lo, first + hi );
-    if constexpr ( upper ) return std::upper_bound( first + lo, first + hi, key, comp );
-    else                   return std::lower_bound( first + lo, first + hi, key, comp );
+    return bound<upper>( first + lo, first + hi, key, comp );
 }
 
 // The first position p in [first, last) for which comp( key, *p ) holds or,
@@ -283,8 +317,7 @@ T * gallop_back( T * const first, T * const last, T const & key, Comparator & co
     }
     hi = std::min( hi, size );
     prefetch_range( last - hi, last - lo );
-    if constexpr ( upper ) return std::upper_bound( last - hi, last - lo, key, comp );
-    else                   return std::lower_bound( last - hi, last - lo, key, comp );
+    return bound<upper>( last - hi, last - lo, key, comp );
 }
 
 // Swaps [first, last) with the range at other. Trivially copyable elements
@@ -432,7 +465,7 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_forwards( T * left, T * const leftEnd, T *
             auto steps{ std::min( chunk, last - right ) };
             for ( ; steps; --steps ) {
                 bool const takeRight{ comp( *right, *left ) };
-                T * const source{ takeRight ? right : left };
+                T * const source{ PSI_VM_DETAIL_MERGE_UNPREDICTABLE( takeRight ) ? right : left };
                 right += takeRight;
                 left  += !takeRight;
                 *out++ = std::move( *source );
@@ -493,7 +526,7 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_backwards( T * const first, T * left, T * 
             auto steps{ std::min( chunk, left - first ) };
             for ( ; steps; --steps ) {
                 bool const takeLeft{ comp( right[ -1 ], left[ -1 ] ) };
-                T * const source{ takeLeft ? left - 1 : right - 1 };
+                T * const source{ PSI_VM_DETAIL_MERGE_UNPREDICTABLE( takeLeft ) ? left - 1 : right - 1 };
                 left  -= takeLeft;
                 right -= !takeLeft;
                 *--out = std::move( *source );
@@ -708,7 +741,7 @@ T * merge_into_free_space( T * & pending, T * const pendingEnd, T * block, T * c
                 T * const chunkBlock{ block };
                 for ( auto i{ n }; i; --i ) {
                     bool const take{ takeBlock( *block, *pending ) };
-                    T * const source{ take ? block : pending };
+                    T * const source{ PSI_VM_DETAIL_MERGE_UNPREDICTABLE( take ) ? block : pending };
                     block   += take;
                     pending += !take;
                     *out++ = std::move( *source );
@@ -974,3 +1007,4 @@ void adaptive_merge( T * const first, T * const middle, T * const last, Comparat
 
 #undef PSI_VM_DETAIL_MERGE_NOINLINE
 #undef PSI_VM_DETAIL_MERGE_INLINE
+#undef PSI_VM_DETAIL_MERGE_UNPREDICTABLE
