@@ -17,9 +17,12 @@
 ///         the whole block when that element goes first;
 ///       - a plain merge for moderately unequal runs;
 ///       - a merge without data dependent branches for similar runs of small
-///         elements.
-///     The last two notice runs of either side in the input and then gallop
-///     over them, both sides in turn, as long as the runs stay long.
+///         elements;
+///       - for similar runs that both fit, a merge without data dependent
+///         branches that runs from both ends at once.
+///     The plain and the branchless merges notice runs of either side in the
+///     input and then gallop over them, both sides in turn, as long as the
+///     runs stay long.
 ///   * Elements of one run that go after (or before) the whole other run pass
 ///     it in one rotation when there are many of them.
 ///   * Two runs that are both at least twice as long as the scratch storage
@@ -59,7 +62,8 @@
 ///     Cornell University technical report TR 81-452, 1981.
 ///   * The merge loop without data dependent branches: a common technique,
 ///     used for example by the merges of Igor van den Hoven's quadsort
-///     (https://github.com/scandum/quadsort, The Unlicense).
+///     (https://github.com/scandum/quadsort, The Unlicense). The merge from
+///     both ends at once follows the bidirectional (parity) merge of quadsort.
 ///   * The binary search without branches: P.-V. Khuong and P. Morin, "Array
 ///     layouts for comparison-based searching", ACM Journal of Experimental
 ///     Algorithmics 22, 2017.
@@ -141,6 +145,9 @@ namespace psi::vm::detail::stable_merge
 inline constexpr std::size_t gallop_ratio    { 16 };
 inline constexpr std::size_t branchless_ratio{  3 };
 inline constexpr std::size_t branchless_size {  8 };
+// Runs that together fit the scratch storage (or the stack buffer) and whose
+// lengths differ by less than this ratio are merged from both ends at once.
+inline constexpr std::size_t both_ends_ratio {  3 };
 // Elements larger than branchless_size gallop from a higher ratio: from
 // medium_gallop_ratio up to 32 bytes and from large_gallop_ratio above. Each
 // element of such a merge costs a copy of many bytes, so a comparison that
@@ -679,6 +686,67 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_right_buffered( T * const first, T * const
     std::destroy( buffer, bufferEnd );
 }
 
+inline bool similar_runs( std::size_t const a, std::size_t const b ) noexcept
+{
+    return std::max( a, b ) < std::min( a, b ) * both_ends_ratio;
+}
+
+// Merges two runs that both fit the buffer: both runs move to the buffer and
+// the merge runs from both ends at once, into [first, last). Each step of the
+// merge loop without data dependent branches waits for the comparison of the
+// previous step, so a single loop runs at the latency of a load and a compare
+// per element; the two ends are independent and overlap. A round makes n
+// steps from each end, where n is half the length of the shorter remaining
+// run: then neither end runs past its runs, so the loop needs no bounds
+// checks, and neither end reads an element that the other end has already
+// moved out. Equal elements of the left run go first at both ends.
+template <typename T, typename Comparator>
+PSI_VM_DETAIL_MERGE_INLINE void merge_both_buffered( T * const first, T * const middle, T * const last, Comparator & comp, T * const buffer ) noexcept
+{
+    T * const bufferEnd{ std::uninitialized_move( first, last, buffer ) };
+    T * left     { buffer                };
+    T * leftEnd  { buffer + ( middle - first ) };
+    T * right    { leftEnd               };
+    T * rightEnd { bufferEnd             };
+    T * out      { first                 };
+    T * outEnd   { last                  };
+    for ( ;; ) {
+        auto steps{ std::min( leftEnd - left, rightEnd - right ) / 2 };
+        if ( !steps )
+            break;
+        for ( ; steps; --steps ) {
+            bool const takeRight{ comp( *right, *left ) };
+            T * const source{ PSI_VM_DETAIL_MERGE_UNPREDICTABLE( takeRight ) ? right : left };
+            right += takeRight;
+            left  += !takeRight;
+            *out++ = std::move( *source );
+
+            bool const takeLeft{ comp( rightEnd[ -1 ], leftEnd[ -1 ] ) };
+            T * const sourceEnd{ PSI_VM_DETAIL_MERGE_UNPREDICTABLE( takeLeft ) ? leftEnd - 1 : rightEnd - 1 };
+            leftEnd  -= takeLeft;
+            rightEnd -= !takeLeft;
+            *--outEnd = std::move( *sourceEnd );
+        }
+    }
+    // At most one of the runs has one element left.
+    if ( left != leftEnd && right != rightEnd ) {
+        if ( leftEnd - left == 1 ) {
+            T * const rightRun{ bound<false>( right, rightEnd, *left, comp ) };
+            out    = std::move( right, rightRun, out );
+            *out++ = std::move( *left++ );
+            right  = rightRun;
+        } else {
+            T * const leftRun{ bound<true>( left, leftEnd, *right, comp ) };
+            out    = std::move( left, leftRun, out );
+            *out++ = std::move( *right++ );
+            left   = leftRun;
+        }
+    }
+    out = std::move( left , leftEnd , out );
+    std::move( right, rightEnd, out );
+    std::destroy( buffer, bufferEnd );
+}
+
 template <typename T, typename Comparator>
 void merge( T * first, T * middle, T * last, Comparator & comp, T * buffer, std::size_t bufferSize ) noexcept;
 
@@ -902,6 +970,7 @@ void merge( T * first, T * middle, T * last, Comparator & comp, T * const buffer
         last  = std::lower_bound( middle, last, middle[ -1 ], comp );
         auto const left { static_cast<std::size_t>( middle - first ) };
         auto const right{ static_cast<std::size_t>( last - middle ) };
+        if ( left + right <= bufferSize && similar_runs( left, right ) ) { merge_both_buffered( first, middle, last, comp, buffer ); return; }
         if ( right <= left && right <= bufferSize ) { merge_right_buffered( first, middle, last, comp, buffer ); return; }
         if ( left  <= bufferSize                  ) { merge_left_buffered ( first, middle, last, comp, buffer ); return; }
         if ( left == 1 || right == 1 ) {
@@ -987,13 +1056,17 @@ PSI_VM_DETAIL_MERGE_NOINLINE void merge_with_stack_buffer( T * const first, T * 
 // Stable merge of the sorted runs [first, middle) and [middle, last) with
 // `bufferSize` elements of uninitialized scratch storage at `buffer`. A stack
 // buffer replaces the caller's scratch storage when the stack buffer is larger
-// and the shorter run does not fit the caller's storage.
+// and the caller's storage does not hold the shorter run or, for similar runs
+// that together fit the stack buffer, both runs.
 template <typename T, typename Comparator>
 void adaptive_merge( T * const first, T * const middle, T * const last, Comparator comp, T * const buffer, std::size_t const bufferSize ) noexcept
 {
     if constexpr ( stack_buffer_size<T> >= 8 ) {
-        auto const shorter{ static_cast<std::size_t>( std::min( middle - first, last - middle ) ) };
-        if ( bufferSize < stack_buffer_size<T> && bufferSize < shorter ) {
+        auto const leftSize { static_cast<std::size_t>( middle - first ) };
+        auto const rightSize{ static_cast<std::size_t>( last - middle  ) };
+        auto const shorter  { std::min( leftSize, rightSize ) };
+        auto const needed   { leftSize + rightSize <= stack_buffer_size<T> && similar_runs( leftSize, rightSize ) ? leftSize + rightSize : shorter };
+        if ( bufferSize < stack_buffer_size<T> && bufferSize < needed ) {
             merge_with_stack_buffer( first, middle, last, comp );
             return;
         }
