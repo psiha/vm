@@ -14,6 +14,8 @@
 ///       - a plain merge for moderately unequal runs;
 ///       - a merge without data dependent branches for similar runs of small
 ///         elements.
+///     The last two notice runs of either side in the input and then gallop
+///     over them, both sides in turn, as long as the runs stay long.
 ///   * Two runs that are both at least twice as long as the scratch storage
 ///     (or the stack buffer) use a block merge. Elements of one run that go
 ///     after (or before) the whole other run first pass it in one rotation
@@ -152,6 +154,28 @@ inline constexpr std::size_t max_blocks            { 4096 };
 // 256 steps and up to 10% at 64 steps.
 inline constexpr std::size_t block_merge_round     {  256 };
 
+// The merge loops gallop over runs in the input: the galloping mode of
+// CPython's list sort. The loop without data dependent branches takes its
+// steps in chunks, and a chunk that took all of its elements from one run
+// starts the galloping. The plain loop starts it when a run of at least a
+// chunk of elements of the run in place has ended. Neither loop counts wins
+// in its single steps. The galloping goes on, both runs in turn, while each
+// pair of gallops moves at least a chunk of elements. The chunk is four times
+// as long as the expected run of the longer side on random keys (the run
+// length ratio plus one), and at least run_chunk_min steps, so that on random
+// keys a run of the longer side reaches a chunk with a probability of about
+// 2% (e^-4). Elements larger than branchless_size do not gallop this way:
+// their plain loop predicts its branches on runs, and the extra work in its
+// steps made some merges of 16 and 64 byte elements up to 1.27 times slower on
+// AMD Zen 5.
+inline constexpr std::size_t run_chunk_min{ 8 };
+template <typename T>
+inline constexpr bool gallops_over_runs{ sizeof( T ) <= branchless_size };
+constexpr std::ptrdiff_t run_chunk( std::size_t const ratio ) noexcept
+{
+    return static_cast<std::ptrdiff_t>( std::max( run_chunk_min, 4 * ( ratio + 1 ) ) );
+}
+
 inline void prefetch( void const * const address ) noexcept
 {
 #if defined( __GNUC__ ) || defined( __clang__ )
@@ -199,23 +223,25 @@ T * gallop( T * const first, T * const last, T const & key, Comparator & comp ) 
     else                   return std::lower_bound( first + lo, first + hi, key, comp );
 }
 
-// The first position p in [first, last) for which comp( key, *p ) holds,
-// searched backwards from last.
-template <typename T, typename Comparator>
-T * gallop_upper_back( T * const first, T * const last, T const & key, Comparator & comp ) noexcept
+// The first position p in [first, last) for which comp( key, *p ) holds or,
+// when not upper, for which comp( *p, key ) does not hold, searched backwards
+// from last.
+template <bool upper, typename T, typename Comparator>
+T * gallop_back( T * const first, T * const last, T const & key, Comparator & comp ) noexcept
 {
     auto const size{ static_cast<std::size_t>( last - first ) };
     std::size_t lo    { 0 };
     std::size_t hi    { 1 };
     std::size_t stride{ 1 };
-    while ( hi < size && comp( key, last[ -static_cast<std::ptrdiff_t>( hi ) ] ) ) {
+    while ( hi < size && ( upper ? comp( key, last[ -static_cast<std::ptrdiff_t>( hi ) ] ) : !comp( last[ -static_cast<std::ptrdiff_t>( hi ) ], key ) ) ) {
         lo      = hi;
         stride  = std::min( 2 * stride, gallop_max_stride<T> );
         hi     += stride;
     }
     hi = std::min( hi, size );
     prefetch_range( last - hi, last - lo );
-    return std::upper_bound( last - hi, last - lo, key, comp );
+    if constexpr ( upper ) return std::upper_bound( last - hi, last - lo, key, comp );
+    else                   return std::lower_bound( last - hi, last - lo, key, comp );
 }
 
 // Swaps [first, last) with the range at other. Trivially copyable elements
@@ -274,6 +300,142 @@ T * rotate( T * first, T * middle, T * last, T * const buffer, std::size_t const
     return result;
 }
 
+// The merge loops of the buffered merges below and their galloping mode (see
+// run_chunk). The loops keep their positions in local variables and the
+// galloping returns them by value: a lambda that captured the positions by
+// reference made Clang load and store them through memory in every step.
+template <typename T>
+struct positions { T * left; T * right; T * out; };
+
+// Forwards: the left run in the buffer, [left, leftEnd), the right run in
+// place, [right, last), the output from out. The caller trimmed the runs, so
+// the last left element is greater than every right element and the right run
+// always runs out first.
+template <typename T, typename Comparator>
+positions<T> gallop_forwards( T * left, T * const leftEnd, T * right, T * const last, T * out, Comparator & comp, std::ptrdiff_t const chunk ) noexcept
+{
+    for ( ;; ) {
+        T * const rightEnd{ gallop<false>( right, last, *left, comp ) };
+        out = std::move( right, rightEnd, out );
+        auto moved{ rightEnd - right };
+        right = rightEnd;
+        if ( right == last )
+            break;
+        T * const runEnd{ gallop<true>( left, leftEnd, *right, comp ) };
+        out    = std::move( left, runEnd, out );
+        moved += runEnd - left;
+        left   = runEnd;
+        if ( moved < chunk )
+            break;
+    }
+    return { left, right, out };
+}
+
+// The loop without data dependent branches takes its steps in chunks and
+// gallops after a chunk that took all of its elements from one run. The plain
+// loop gallops when a run of at least a chunk of elements of the run in place
+// has ended, expecting more such runs: only the steps that take an element of
+// the buffered run look at the length of the run, so the steps of the run in
+// place cost nothing more, while chunks would cost a mispredicted loop exit per
+// chunk.
+template <bool branchless, typename T, typename Comparator>
+PSI_VM_DETAIL_MERGE_INLINE void merge_forwards( T * left, T * const leftEnd, T * right, T * const last, T * out, Comparator & comp, std::ptrdiff_t const chunk ) noexcept
+{
+    if constexpr ( branchless ) {
+        while ( right != last ) {
+            T * const chunkRight{ right };
+            auto steps{ std::min( chunk, last - right ) };
+            for ( ; steps; --steps ) {
+                bool const takeRight{ comp( *right, *left ) };
+                T * const source{ takeRight ? right : left };
+                right += takeRight;
+                left  += !takeRight;
+                *out++ = std::move( *source );
+            }
+            if ( right - chunkRight == chunk || right == chunkRight ) {
+                auto const p{ gallop_forwards( left, leftEnd, right, last, out, comp, chunk ) };
+                left = p.left; right = p.right; out = p.out;
+            }
+        }
+    } else {
+        T * runStart{ right };
+        while ( right != last ) {
+            if ( comp( *right, *left ) ) [[ likely ]] {
+                *out++ = std::move( *right++ );
+            } else if ( !gallops_over_runs<T> || right - runStart < chunk ) [[ likely ]] {
+                *out++ = std::move( *left++ );
+                runStart = right;
+            } else {
+                auto const p{ gallop_forwards( left, leftEnd, right, last, out, comp, chunk ) };
+                left = p.left; right = p.right; out = p.out;
+                runStart = right;
+            }
+        }
+    }
+    std::move( left, leftEnd, out );
+}
+
+// Backwards: the left run in place, [first, left), the right run in the
+// buffer, [rightBegin, right), the output in front of out. The caller trimmed
+// the runs, so the first right element is less than every left element and the
+// left run always runs out first.
+template <typename T, typename Comparator>
+positions<T> gallop_backwards( T * const first, T * left, T * const rightBegin, T * right, T * out, Comparator & comp, std::ptrdiff_t const chunk ) noexcept
+{
+    for ( ;; ) {
+        T * const leftBegin{ gallop_back<true>( first, left, right[ -1 ], comp ) };
+        out = std::move_backward( leftBegin, left, out );
+        auto moved{ left - leftBegin };
+        left = leftBegin;
+        if ( left == first )
+            break;
+        T * const runBegin{ gallop_back<false>( rightBegin, right, left[ -1 ], comp ) };
+        out    = std::move_backward( runBegin, right, out );
+        moved += right - runBegin;
+        right  = runBegin;
+        if ( moved < chunk )
+            break;
+    }
+    return { left, right, out };
+}
+
+template <bool branchless, typename T, typename Comparator>
+PSI_VM_DETAIL_MERGE_INLINE void merge_backwards( T * const first, T * left, T * const rightBegin, T * right, T * out, Comparator & comp, std::ptrdiff_t const chunk ) noexcept
+{
+    if constexpr ( branchless ) {
+        while ( left != first ) {
+            T * const chunkLeft{ left };
+            auto steps{ std::min( chunk, left - first ) };
+            for ( ; steps; --steps ) {
+                bool const takeLeft{ comp( right[ -1 ], left[ -1 ] ) };
+                T * const source{ takeLeft ? left - 1 : right - 1 };
+                left  -= takeLeft;
+                right -= !takeLeft;
+                *--out = std::move( *source );
+            }
+            if ( chunkLeft - left == chunk || left == chunkLeft ) {
+                auto const p{ gallop_backwards( first, left, rightBegin, right, out, comp, chunk ) };
+                left = p.left; right = p.right; out = p.out;
+            }
+        }
+    } else {
+        T * runStart{ left };
+        while ( left != first ) {
+            if ( comp( right[ -1 ], left[ -1 ] ) ) [[ likely ]] {
+                *--out = std::move( *--left );
+            } else if ( !gallops_over_runs<T> || runStart - left < chunk ) [[ likely ]] {
+                *--out = std::move( *--right );
+                runStart = left;
+            } else {
+                auto const p{ gallop_backwards( first, left, rightBegin, right, out, comp, chunk ) };
+                left = p.left; right = p.right; out = p.out;
+                runStart = left;
+            }
+        }
+    }
+    std::move_backward( rightBegin, right, out );
+}
+
 // Merges a left run that fits the buffer: the left run moves to the buffer and
 // the merge runs forwards. The caller trimmed the runs, so the last element of
 // the left run is greater than every element of the right run, and the right
@@ -284,10 +446,10 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_left_buffered( T * const first, T * const 
     auto const shortSize{ static_cast<std::size_t>( middle - first ) };
     auto const longSize { static_cast<std::size_t>( last - middle ) };
     T * const bufferEnd{ std::uninitialized_move( first, middle, buffer ) };
-    T * left { buffer };
-    T * right{ middle };
-    T * out  { first  };
     if ( longSize >= shortSize * gallop_ratio ) {
+        T * left { buffer };
+        T * right{ middle };
+        T * out  { first  };
         for ( ;; ) {
             // the right elements that are less than the next left element
             T * const rightEnd{ gallop<false>( right, last, *left, comp ) };
@@ -297,21 +459,12 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_left_buffered( T * const first, T * const 
                 break;
             *out++ = std::move( *left++ );
         }
-    } else if ( sizeof( T ) > branchless_size || longSize >= shortSize * branchless_ratio ) {
-        while ( right != last ) {
-            if ( comp( *right, *left ) ) [[ likely ]] { *out++ = std::move( *right++ ); }
-            else                                      { *out++ = std::move( *left ++ ); }
-        }
+        std::move( left, bufferEnd, out );
     } else {
-        while ( right != last ) {
-            bool const takeRight{ comp( *right, *left ) };
-            T * const source{ takeRight ? right : left };
-            right += takeRight;
-            left  += !takeRight;
-            *out++ = std::move( *source );
-        }
+        std::ptrdiff_t const chunk{ run_chunk( longSize / shortSize ) };
+        if ( sizeof( T ) > branchless_size || longSize >= shortSize * branchless_ratio ) merge_forwards<false>( buffer, bufferEnd, middle, last, first, comp, chunk );
+        else                                                                           merge_forwards<true >( buffer, bufferEnd, middle, last, first, comp, chunk );
     }
-    std::move( left, bufferEnd, out );
     std::destroy( buffer, bufferEnd );
 }
 
@@ -325,34 +478,25 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_right_buffered( T * const first, T * const
     auto const longSize { static_cast<std::size_t>( middle - first ) };
     auto const shortSize{ static_cast<std::size_t>( last - middle ) };
     T * const bufferEnd{ std::uninitialized_move( middle, last, buffer ) };
-    T * left { middle    };
-    T * right{ bufferEnd };
-    T * out  { last      };
     if ( longSize >= shortSize * gallop_ratio ) {
+        T * left { middle    };
+        T * right{ bufferEnd };
+        T * out  { last      };
         for ( ;; ) {
             // the left elements that are greater than the last right element
-            T * const leftBegin{ gallop_upper_back( first, left, right[ -1 ], comp ) };
+            T * const leftBegin{ gallop_back<true>( first, left, right[ -1 ], comp ) };
             out  = std::move_backward( leftBegin, left, out );
             left = leftBegin;
             if ( left == first )
                 break;
             *--out = std::move( *--right );
         }
-    } else if ( sizeof( T ) > branchless_size || longSize >= shortSize * branchless_ratio ) {
-        while ( left != first ) {
-            if ( comp( right[ -1 ], left[ -1 ] ) ) [[ likely ]] { *--out = std::move( *--left  ); }
-            else                                                { *--out = std::move( *--right ); }
-        }
+        std::move_backward( buffer, right, out );
     } else {
-        while ( left != first ) {
-            bool const takeLeft{ comp( right[ -1 ], left[ -1 ] ) };
-            T * const source{ takeLeft ? left - 1 : right - 1 };
-            left  -= takeLeft;
-            right -= !takeLeft;
-            *--out = std::move( *source );
-        }
+        std::ptrdiff_t const chunk{ run_chunk( longSize / shortSize ) };
+        if ( sizeof( T ) > branchless_size || longSize >= shortSize * branchless_ratio ) merge_backwards<false>( first, middle, buffer, bufferEnd, last, comp, chunk );
+        else                                                                           merge_backwards<true >( first, middle, buffer, bufferEnd, last, comp, chunk );
     }
-    std::move_backward( buffer, right, out );
     std::destroy( buffer, bufferEnd );
 }
 
@@ -370,7 +514,7 @@ enum class merge_loop { gallop, plain, branchless };
 // moves into the place of the merged block. Stops when either side runs out
 // and returns the first element of the block that is left.
 template <bool blockFromLeft, typename T, typename Comparator>
-T * merge_into_free_space( T * & pending, T * const pendingEnd, T * block, T * const blockEnd, T * slot, T * out, Comparator & comp, merge_loop const loop ) noexcept
+T * merge_into_free_space( T * & pending, T * const pendingEnd, T * block, T * const blockEnd, T * slot, T * out, Comparator & comp, merge_loop const loop, std::ptrdiff_t const chunk ) noexcept
 {
     auto const takeBlock{ [ & ]( T const & b, T const & p ) noexcept { return blockFromLeft ? !comp( p, b ) : comp( b, p ); } };
     bool const elsewhere{ block != slot };
@@ -396,30 +540,48 @@ T * merge_into_free_space( T * & pending, T * const pendingEnd, T * block, T * c
     // are skewed, a round of single steps follows each pair of runs: at most
     // as many steps as there are pending elements, so the output stays in
     // front of the slot elements that the consumed block elements make room
-    // for, and those move after the round.
+    // for, and those move after the round. A pair of gallops that moved at
+    // least a chunk of elements skips the round, and the round ends early on
+    // a run as the loops of the buffered merges notice it (see run_chunk).
     while ( pending != pendingEnd && block != blockEnd ) {
+        T * const blockBefore{ block };
         moveBlockRun( gallop<blockFromLeft>( block, blockEnd, *pending, comp ) );
         if ( block == blockEnd )
             break;
         T * const pendingRun{ gallop<!blockFromLeft>( pending, pendingEnd, *block, comp ) };
         out     = std::move( pending, pendingRun, out );
+        auto const moved{ ( block - blockBefore ) + ( pendingRun - pending ) };
         pending = pendingRun;
-        if ( loop == merge_loop::gallop || pending == pendingEnd )
+        if ( loop == merge_loop::gallop || pending == pendingEnd || ( gallops_over_runs<T> && moved >= chunk ) )
             continue;
         T * const start{ block };
         auto steps{ std::min( { pendingEnd - pending, blockEnd - block, static_cast<std::ptrdiff_t>( block_merge_round ) } ) };
         if ( loop == merge_loop::branchless ) {
-            for ( ; steps; --steps ) {
-                bool const take{ takeBlock( *block, *pending ) };
-                T * const source{ take ? block : pending };
-                block   += take;
-                pending += !take;
-                *out++ = std::move( *source );
+            while ( steps ) {
+                auto const n{ std::min( steps, chunk ) };
+                T * const chunkBlock{ block };
+                for ( auto i{ n }; i; --i ) {
+                    bool const take{ takeBlock( *block, *pending ) };
+                    T * const source{ take ? block : pending };
+                    block   += take;
+                    pending += !take;
+                    *out++ = std::move( *source );
+                }
+                steps -= n;
+                if ( n == chunk && ( block - chunkBlock == chunk || block == chunkBlock ) )
+                    break;
             }
         } else {
+            T * runStart{ block };
             for ( ; steps; --steps ) {
-                if ( takeBlock( *block, *pending ) ) *out++ = std::move( *block  ++ );
-                else                                 *out++ = std::move( *pending++ );
+                if ( takeBlock( *block, *pending ) ) {
+                    *out++ = std::move( *block++ );
+                } else {
+                    if ( gallops_over_runs<T> && block - runStart >= chunk )
+                        break;
+                    *out++ = std::move( *pending++ );
+                    runStart = block;
+                }
             }
         }
         if ( elsewhere ) {
@@ -456,6 +618,7 @@ PSI_VM_DETAIL_MERGE_NOINLINE void block_merge( T * const first, T * const middle
     auto const rightSize{ static_cast<std::size_t>( last - middle ) };
     std::size_t const blocks{ leftSize / blockSize };
     std::size_t const ratio { std::max( leftSize, rightSize ) / std::min( leftSize, rightSize ) };
+    std::ptrdiff_t const chunk{ run_chunk( ratio ) };
     merge_loop  const loop  {
         ratio >= gallop_ratio ? merge_loop::gallop :
         ratio >= branchless_ratio || sizeof( T ) > branchless_size ? merge_loop::plain : merge_loop::branchless
@@ -518,8 +681,8 @@ PSI_VM_DETAIL_MERGE_NOINLINE void block_merge( T * const first, T * const middle
             }
             T * const pendingBegin{ pending };
             rest = fromLeft
-                ? merge_into_free_space<true >( pending, pendingEnd, block, blockEnd, slot, out, comp, loop )
-                : merge_into_free_space<false>( pending, pendingEnd, block, blockEnd, slot, out, comp, loop );
+                ? merge_into_free_space<true >( pending, pendingEnd, block, blockEnd, slot, out, comp, loop, chunk )
+                : merge_into_free_space<false>( pending, pendingEnd, block, blockEnd, slot, out, comp, loop, chunk );
             out += ( pending - pendingBegin ) + ( rest - block );
             if ( rest != blockEnd ) {
                 std::destroy( buffer, pendingEnd );
