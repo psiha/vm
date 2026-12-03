@@ -158,13 +158,14 @@ namespace
     }
 
     // Run lengths that cross the thresholds of each merge loop (ratios 1, 2,
-    // 3, 15, 16 and more, in both directions) and the edge cases of empty and
-    // single element runs.
+    // 3, 15, 16, 64, 128, 1024 and more, in both directions) and the edge
+    // cases of empty and single element runs.
     constexpr std::pair<std::size_t, std::size_t> run_sizes[]
     {
         {     0,     0 }, {     0,     5 }, {     5,     0 }, {     1,     1 }, {     1,    40 }, {    40,     1 },
         {     2,     2 }, {     3,    50 }, {    50,     3 }, {   100,   100 }, {   200,   100 }, {   100,   200 },
         {   300,   100 }, {   100,   300 }, {  1500,   100 }, {  1600,   100 }, {   100,  1600 }, {  1000,  1000 },
+        {   700,    10 }, {    10,   700 }, {  1400,    10 }, {    10,  1400 }, { 30000,    12 }, {    12, 30000 },
         {  5000,   997 }, {  3000,     7 }, {     7,  3000 }, { 20000,    40 }, {    40, 20000 }, { 12000,  4000 },
         // Both runs longer than four times the stack buffer of keys up to 8
         // bytes, or of 16 bytes: the block merge.
@@ -236,6 +237,33 @@ TEST( inplace_merge, block_merge_non_trivially_copyable_keys )
     EXPECT_EQ( tracked_key::live, 0 );
 }
 
+// The merges with a floating run: the shorter run one to four times as long as
+// the scratch storage, called directly. The ring of the scratch storage wraps
+// around, and the elements in place move down to the other run (or up), many
+// times with the smaller buffers.
+template <typename T>
+void check_floating_merge()
+{
+    std::mt19937 rng{ 7 };
+    constexpr std::pair<std::size_t, std::size_t> sizes[]{ { 1000, 1000 }, { 3000, 500 }, { 500, 3000 }, { 20000, 400 }, { 400, 20000 }, { 2000, 1900 } };
+    for ( auto const shape : { pattern::random, pattern::few_keys, pattern::all_equal, pattern::right_after_left, pattern::right_before_left, pattern::clustered, pattern::alternating } ) {
+        for ( auto const [ leftSize, rightSize ] : sizes ) {
+            std::size_t const shorter{ std::min( leftSize, rightSize ) };
+            for ( std::size_t const bufferSize : { shorter / 4 + 1, shorter / 3, shorter / 2, shorter / 2 + 1, shorter - 1 } )
+                check_merge<T, comparator_erasure::never, true>( make_keys( shape, leftSize, rightSize, rng ), leftSize, bufferSize );
+        }
+    }
+}
+
+TEST( inplace_merge, floating_merge_small_keys     ) { check_floating_merge<small_key    >(); }
+TEST( inplace_merge, floating_merge_wide_keys      ) { check_floating_merge<wide_key     >(); }
+TEST( inplace_merge, floating_merge_move_only_keys ) { check_floating_merge<move_only_key>(); }
+TEST( inplace_merge, floating_merge_non_trivially_copyable_keys )
+{
+    check_floating_merge<tracked_key>();
+    EXPECT_EQ( tracked_key::live, 0 );
+}
+
 // Random block merges with every density of equal keys, from all keys equal
 // to all keys distinct.
 TEST( inplace_merge, block_merge_random_differential )
@@ -287,6 +315,21 @@ TEST( inplace_merge, galloping_comparison_count )
     vm::inplace_merge( values.begin(), values.begin() + static_cast<std::ptrdiff_t>( leftSize ), values.end(), counting, buffer, rightSize );
     EXPECT_TRUE( std::ranges::is_sorted( values, key_less{} ) );
     EXPECT_LT( comparisons, std::size_t{ 1'000 } ) << "a linear merge would take about " << leftSize;
+}
+
+// The merge gallops from a lower run length ratio when each comparison is a
+// call: through a function pointer, or through the erased comparator, which
+// says so. Other comparators with state are inlined like stateless ones.
+TEST( inplace_merge, comparators_that_call )
+{
+    namespace sm = detail::stable_merge;
+    static_assert(  sm::calls_to_compare<erased_ref_predicate<wide_key>> );
+    static_assert(  sm::calls_to_compare<bool ( * )( wide_key const &, wide_key const & ) noexcept> );
+    static_assert( !sm::calls_to_compare<key_less> );
+    std::uint32_t offset{ 0 };
+    auto const withState{ [ &offset ]( wide_key const & a, wide_key const & b ) noexcept { return a.key + offset < b.key + offset; } };
+    static_assert( !sm::calls_to_compare<decltype( withState )> );
+    EXPECT_TRUE( withState( make<wide_key>( 1, 0 ), make<wide_key>( 2, 1 ) ) );
 }
 
 // The container overload uses the spare capacity as scratch storage. Under
