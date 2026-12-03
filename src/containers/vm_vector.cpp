@@ -262,6 +262,19 @@ void * mem_mapping::expand_view( std::size_t const target_size )
     return attached_data();
 }
 
+namespace
+{
+    constinit std::atomic<std::uint32_t> file_length_holds{ 0 };
+} // anonymous namespace
+
+void hold_file_lengths() noexcept { file_length_holds.fetch_add( 1, std::memory_order_acq_rel ); }
+void release_file_lengths() noexcept
+{
+    [[ maybe_unused ]] auto const previous{ file_length_holds.fetch_sub( 1, std::memory_order_acq_rel ) };
+    BOOST_ASSERT_MSG( previous != 0, "file lengths released more often than held" );
+}
+bool file_lengths_held() noexcept { return file_length_holds.load( std::memory_order_acquire ) != 0; }
+
 [[ gnu::noinline ]]
 void * mem_mapping::shrink_to_slow( std::size_t const target_size ) noexcept( mapping::views_downsizeable )
 {
@@ -279,7 +292,7 @@ void * mem_mapping::shrink_to_slow( std::size_t const target_size ) noexcept( ma
     // length would not actually be smaller the resize is skipped outright,
     // which also spares the syscall for the common small-shrink case.
     auto const new_file_length{ file_length_for( storage_size ) };
-    auto const resize_file    { new_file_length < current_file_length };
+    auto const resize_file    { ( new_file_length < current_file_length ) && !file_lengths_held() };
     if constexpr ( mapping::views_downsizeable )
     {
         view_.shrink( storage_size );

@@ -265,6 +265,44 @@ TEST( vm_vector, file_length_stays_page_aligned_across_growth_and_shrink )
 }
 
 
+// While file lengths are held a shrink leaves the file as long as it was (a
+// reader in another process may still touch its pages) and the contents read
+// back; once the hold is released a shrink hands the slack back again.
+TEST( vm_vector, held_file_lengths_survive_a_shrink )
+{
+    auto const test_vec{ "test_held_length.vec" };
+    auto const file_length{ [ & ]{ return static_cast<std::size_t>( std::filesystem::file_size( test_vec ) ); } };
+    std::error_code ec;
+    std::filesystem::remove( test_vec, ec );
+    {
+        psi::vm::vm_vector<std::uint32_t, std::uint32_t> vec;
+        vec.map_file( test_vec, flags::named_object_construction_policy::create_new_or_truncate_existing );
+        for ( std::uint32_t i{ 0 }; i < 40'000; ++i )
+            vec.emplace_back( i );
+        auto const grown_length{ file_length() };
+
+        hold_file_lengths();
+        hold_file_lengths(); // holds nest
+        EXPECT_TRUE( file_lengths_held() );
+        vec.resize( 1'000 );
+        vec.shrink_to_fit();
+        EXPECT_EQ( file_length(), grown_length );
+        release_file_lengths();
+        vec.resize( 500 );
+        EXPECT_EQ( file_length(), grown_length ) << "one hold is still taken";
+        for ( std::uint32_t i{ 0 }; i < 500; ++i )
+            ASSERT_EQ( vec[ i ], i );
+
+        release_file_lengths();
+        EXPECT_FALSE( file_lengths_held() );
+        vec.shrink_to_fit();
+        EXPECT_LT( file_length(), grown_length );
+        for ( std::uint32_t i{ 0 }; i < 500; ++i )
+            ASSERT_EQ( vec[ i ], i );
+    }
+    std::filesystem::remove( test_vec, ec );
+}
+
 // A container whose file was made sparse takes disk space only for what is
 // written: a large extension stays a hole, on Windows too, where a plain one
 // reserves the whole range. The contents read back unchanged across a reopen,

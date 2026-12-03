@@ -227,6 +227,18 @@ enum class huge_pages : bool { no, yes };
 //! holds (see set_committed_size() for a caller that knows better).
 enum class size_check : bool { strict, relaxed };
 
+//! Holds the length of every file that file backed storage of this process
+//! maps: while at least one hold is taken, a shrink of such storage leaves its
+//! file as long as it was (the pages past the new size stay as slack) and only
+//! the size the storage records goes down. Growth is not affected. For a
+//! process that lets other processes map its files: a file that gets shorter
+//! ends the pages past its new length in every mapping of it, and a reader in
+//! another process that still touches one is killed (SIGBUS). Holds nest: each
+//! hold_file_lengths() is undone by one release_file_lengths().
+void hold_file_lengths   () noexcept;
+void release_file_lengths() noexcept;
+[[ nodiscard ]] bool file_lengths_held() noexcept;
+
 PSI_WARNING_DISABLE_PUSH()
 PSI_WARNING_CLANGCL_DISABLE( -Wignored-attributes )
 
