@@ -401,7 +401,9 @@ T * gallop( T * const first, T * const last, T const & key, Comparator & comp ) 
         stride  = std::min( 2 * stride, gallop_max_stride<T> );
         hi     += stride;
     }
-    hi = std::min( hi, size );
+    // The element whose comparison ended the doubling is not searched again:
+    // the position is in front of it.
+    hi = hi < size ? hi - 1 : size;
     prefetch_range( first + lo, first + hi );
     if constexpr ( upper ) return bisect<true >( first + lo, first + hi, key, comp );
     else                   return bisect<false>( first + lo, first + hi, key, comp );
@@ -422,7 +424,9 @@ T * gallop_back( T * const first, T * const last, T const & key, Comparator & co
         stride  = std::min( 2 * stride, gallop_max_stride<T> );
         hi     += stride;
     }
-    hi = std::min( hi, size );
+    // The element whose comparison ended the doubling is not searched again:
+    // the position is behind it.
+    hi = hi < size ? hi - 1 : size;
     prefetch_range( last - hi, last - lo );
     if constexpr ( upper ) return bisect<true >( last - hi, last - lo, key, comp );
     else                   return bisect<false>( last - hi, last - lo, key, comp );
