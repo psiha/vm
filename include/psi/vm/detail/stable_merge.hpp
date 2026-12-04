@@ -118,14 +118,20 @@
 #   include <intrin.h>
 #   define PSI_VM_DETAIL_MERGE_NOINLINE __declspec( noinline )
 #   define PSI_VM_DETAIL_MERGE_INLINE   __forceinline
+#   define PSI_VM_DETAIL_MERGE_STEPS    __forceinline
 #elif defined( __clang__ )
 #   define PSI_VM_DETAIL_MERGE_NOINLINE [[ gnu::noinline ]]
 #   define PSI_VM_DETAIL_MERGE_INLINE   inline
+    // Clang inlined the step loops of the floating run once the loops that an
+    // element type cannot use were left out, which made the floating run of
+    // 16 byte keys with runs 1.12 times slower.
+#   define PSI_VM_DETAIL_MERGE_STEPS    [[ gnu::noinline ]]
 #else
     // GCC stopped inlining the buffered merges into merge() when merge() grew,
     // which made small merges 15% slower. Clang inlines them on its own.
 #   define PSI_VM_DETAIL_MERGE_NOINLINE [[ gnu::noinline ]]
 #   define PSI_VM_DETAIL_MERGE_INLINE   [[ gnu::always_inline ]] inline
+#   define PSI_VM_DETAIL_MERGE_STEPS    PSI_VM_DETAIL_MERGE_INLINE
 #endif
 // Marks the condition of a select in a merge loop without data dependent
 // branches as unpredictable. Clang otherwise turns a select of the source
@@ -302,6 +308,11 @@ inline constexpr std::size_t block_merge_round     {  256 };
 inline constexpr std::size_t run_chunk_min{ 8 };
 template <typename T>
 inline constexpr bool gallops_over_runs{ sizeof( T ) <= branchless_size };
+// Whether merges of elements of type T can use the loop without data dependent
+// branches (see branchless_similar_large_elements). The loops that a type
+// cannot use are not compiled for it: Clang kept them in every instantiation.
+template <typename T>
+inline constexpr bool uses_branchless{ sizeof( T ) <= branchless_size || branchless_similar_large_elements };
 constexpr std::ptrdiff_t run_chunk( std::size_t const ratio ) noexcept
 {
     return static_cast<std::ptrdiff_t>( std::max( run_chunk_min, 4 * ( ratio + 1 ) ) );
@@ -802,8 +813,8 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_left_buffered( T * const first, T * const 
     } else {
         std::ptrdiff_t const chunk{ run_chunk( longSize / shortSize ) };
         switch ( loop_of<T, Comparator>( longSize / shortSize ) ) {
-            case merge_loop::branchless: merge_forwards<merge_loop::branchless>( buffer, bufferEnd, middle, last, first, comp, chunk ); break;
-            case merge_loop::similar   : merge_forwards<merge_loop::similar   >( buffer, bufferEnd, middle, last, first, comp, chunk ); break;
+            case merge_loop::branchless: if constexpr (  uses_branchless<T> ) merge_forwards<merge_loop::branchless>( buffer, bufferEnd, middle, last, first, comp, chunk ); break;
+            case merge_loop::similar   : if constexpr ( !uses_branchless<T> ) merge_forwards<merge_loop::similar   >( buffer, bufferEnd, middle, last, first, comp, chunk ); break;
             default                    : merge_forwards<merge_loop::plain     >( buffer, bufferEnd, middle, last, first, comp, chunk ); break;
         }
     }
@@ -839,8 +850,8 @@ PSI_VM_DETAIL_MERGE_INLINE void merge_right_buffered( T * const first, T * const
     } else {
         std::ptrdiff_t const chunk{ run_chunk( longSize / shortSize ) };
         switch ( loop_of<T, Comparator>( longSize / shortSize ) ) {
-            case merge_loop::branchless: merge_backwards<merge_loop::branchless>( first, middle, buffer, bufferEnd, last, comp, chunk ); break;
-            case merge_loop::similar   : merge_backwards<merge_loop::similar   >( first, middle, buffer, bufferEnd, last, comp, chunk ); break;
+            case merge_loop::branchless: if constexpr (  uses_branchless<T> ) merge_backwards<merge_loop::branchless>( first, middle, buffer, bufferEnd, last, comp, chunk ); break;
+            case merge_loop::similar   : if constexpr ( !uses_branchless<T> ) merge_backwards<merge_loop::similar   >( first, middle, buffer, bufferEnd, last, comp, chunk ); break;
             default                    : merge_backwards<merge_loop::plain     >( first, middle, buffer, bufferEnd, last, comp, chunk ); break;
         }
     }
@@ -903,7 +914,7 @@ budget_positions<T> gallop_runs_forwards( T * left, T * right, T * out, std::siz
 // are those of the buffered merges, bounded by the output position instead of
 // the end of the left run, and gallop over runs the same way (see run_chunk).
 template <typename T, typename Comparator>
-PSI_VM_DETAIL_MERGE_INLINE positions<T> steps_backwards( T * left, T * right, T * out, std::size_t const n, Comparator & comp, merge_loop const loop, std::ptrdiff_t const chunk ) noexcept
+PSI_VM_DETAIL_MERGE_STEPS positions<T> steps_backwards( T * left, T * right, T * out, std::size_t const n, Comparator & comp, merge_loop const loop, std::ptrdiff_t const chunk ) noexcept
 {
     T * const stop{ out - n };
     if ( loop == merge_loop::gallop ) {
@@ -914,7 +925,7 @@ PSI_VM_DETAIL_MERGE_INLINE positions<T> steps_backwards( T * left, T * right, T 
             if ( out != stop )
                 *--out = std::move( *--right );
         }
-    } else if ( loop == merge_loop::branchless ) {
+    } else if ( uses_branchless<T> && loop == merge_loop::branchless ) {
         while ( out != stop ) {
             auto const steps{ std::min( out - stop, chunk ) };
             T * const chunkLeft{ left };
@@ -974,7 +985,7 @@ PSI_VM_DETAIL_MERGE_INLINE positions<T> steps_backwards( T * left, T * right, T 
 // n steps of a forward merge of [left, ..) and [right, ..) into out, where
 // neither run runs out within the n steps.
 template <typename T, typename Comparator>
-PSI_VM_DETAIL_MERGE_INLINE positions<T> steps_forwards( T * left, T * right, T * out, std::size_t const n, Comparator & comp, merge_loop const loop, std::ptrdiff_t const chunk ) noexcept
+PSI_VM_DETAIL_MERGE_STEPS positions<T> steps_forwards( T * left, T * right, T * out, std::size_t const n, Comparator & comp, merge_loop const loop, std::ptrdiff_t const chunk ) noexcept
 {
     T * const stop{ out + n };
     if ( loop == merge_loop::gallop ) {
@@ -985,7 +996,7 @@ PSI_VM_DETAIL_MERGE_INLINE positions<T> steps_forwards( T * left, T * right, T *
             if ( out != stop )
                 *out++ = std::move( *left++ );
         }
-    } else if ( loop == merge_loop::branchless ) {
+    } else if ( uses_branchless<T> && loop == merge_loop::branchless ) {
         while ( out != stop ) {
             auto const steps{ std::min( stop - out, chunk ) };
             T * const chunkRight{ right };
@@ -1681,4 +1692,5 @@ void adaptive_merge( T * const first, T * const middle, T * const last, Comparat
 
 #undef PSI_VM_DETAIL_MERGE_NOINLINE
 #undef PSI_VM_DETAIL_MERGE_INLINE
+#undef PSI_VM_DETAIL_MERGE_STEPS
 #undef PSI_VM_DETAIL_MERGE_UNPREDICTABLE
