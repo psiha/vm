@@ -1576,13 +1576,14 @@ void merge( T * first, T * middle, T * last, Comparator & comp, T * const buffer
         last  = std::lower_bound( middle, last, middle[ -1 ], comp );
         auto const left { static_cast<std::size_t>( middle - first ) };
         auto const right{ static_cast<std::size_t>( last - middle ) };
-        if ( left + right <= bufferSize && similar_runs( left, right ) ) { merge_both_buffered( first, middle, last, comp, buffer ); return; }
-        if ( right <= left && right <= bufferSize ) { merge_right_buffered( first, middle, last, comp, buffer ); return; }
-        if ( left  <= bufferSize                  ) { merge_left_buffered ( first, middle, last, comp, buffer ); return; }
+        // A single element: the search above found its place.
         if ( left == 1 || right == 1 ) {
             rotate( first, middle, last, buffer, bufferSize );
             return;
         }
+        if ( left + right <= bufferSize && similar_runs( left, right ) ) { merge_both_buffered( first, middle, last, comp, buffer ); return; }
+        if ( right <= left && right <= bufferSize ) { merge_right_buffered( first, middle, last, comp, buffer ); return; }
+        if ( left  <= bufferSize                  ) { merge_left_buffered ( first, middle, last, comp, buffer ); return; }
         // Left elements greater than the whole right run, and right elements
         // less than the whole left run, pass the other run in one rotation
         // when they are at least half as many as the other run has. The block
