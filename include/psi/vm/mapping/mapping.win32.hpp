@@ -73,13 +73,25 @@ struct [[ clang::trivial_abi ]] mapping
     {
         vm::handle::operator=( std::move( source ) );
         file                 = std::move( source.file );
-        view_mapping_flags = source.view_mapping_flags;
-        ap                 = source.ap;
-        source.view_mapping_flags = {};
-        source.ap                 = {};
+        view_mapping_flags     = source.view_mapping_flags;
+#   if PSI_VM_FILE_USERS
+        keeps_length_for_users = source.keeps_length_for_users;
+#   endif
+        ap                     = source.ap;
+        source.view_mapping_flags     = {};
+#   if PSI_VM_FILE_USERS
+        source.keeps_length_for_users = {};
+#   endif
+        source.ap                     = {};
     }
 
     flags::viewing view_mapping_flags{};
+#if PSI_VM_FILE_USERS
+    // A shrink leaves the file length alone while the file has users (see
+    // mappable_objects/file/users.hpp). There is no padding to put it in
+    // here: it makes the type 32 bytes instead of 24.
+    bool           keeps_length_for_users{};
+#endif
     // members below are only required for downsizeable mappings (and is_file_based() info)
     // TODO create a separate mapping type
     flags::mapping::access_rights::object ap;

@@ -141,9 +141,19 @@ foreach( source ${vm_sources} )
   endif()
 endforeach()
 
+# Users of a file another process owns (mappable_objects/file/users.hpp).
+# Off: none of it is compiled, mapping keeps its size and file shrinks carry
+# no extra check.
+option( PSI_VM_FILE_USERS "Registration of processes that map a file another process owns, and storage that keeps its file length for them" OFF )
+if ( NOT PSI_VM_FILE_USERS )
+  set_source_files_properties( ${CMAKE_CURRENT_LIST_DIR}/src/mappable_objects/file/users.cpp PROPERTIES HEADER_FILE_ONLY true )
+endif()
+
 add_library( psi_vm STATIC ${vm_public_headers} ${vm_sources} )
 add_library( psi::vm ALIAS psi_vm )
 target_link_libraries( psi_vm PUBLIC psi_vm_containers )
+# Public: it changes the layout of mapping, so every user must see the same value.
+target_compile_definitions( psi_vm PUBLIC PSI_VM_FILE_USERS=$<BOOL:${PSI_VM_FILE_USERS}> )
 
 if ( CMAKE_SYSTEM_NAME MATCHES "Linux" )
   target_compile_definitions( psi_vm PRIVATE _GNU_SOURCE )

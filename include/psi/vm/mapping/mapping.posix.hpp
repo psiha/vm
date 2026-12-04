@@ -49,11 +49,14 @@ struct [[ clang::trivial_abi ]] mapping
     // checks (is_anonymous reads view_mapping_flags). A defaulted move would
     // copy but NOT clear them, leaving the source appearing "attached".
     constexpr mapping( mapping && source ) noexcept
-        : vm::handle        { std::move( source )                            }
-        , view_mapping_flags{ std::exchange( source.view_mapping_flags, {} ) }
-        , maximum_size      { std::exchange( source.maximum_size      , {} ) }
+        : vm::handle             { std::move( source )                                }
+        , view_mapping_flags     { std::exchange( source.view_mapping_flags     , {} ) }
+#   if PSI_VM_FILE_USERS
+        , keeps_length_for_users { std::exchange( source.keeps_length_for_users , {} ) }
+#   endif
+        , maximum_size           { std::exchange( source.maximum_size           , {} ) }
 #   ifdef __linux__
-        , ephemeral_        { std::exchange( source.ephemeral_        , {} ) }
+        , ephemeral_             { std::exchange( source.ephemeral_             , {} ) }
 #   endif
     {}
 
@@ -92,10 +95,13 @@ struct [[ clang::trivial_abi ]] mapping
     constexpr mapping & operator=( mapping && source ) noexcept
     {
         vm::handle::operator=( std::move( source ) );
-        view_mapping_flags = std::exchange( source.view_mapping_flags, {} );
-        maximum_size       = std::exchange( source.maximum_size      , {} );
+        view_mapping_flags     = std::exchange( source.view_mapping_flags     , {} );
+#   if PSI_VM_FILE_USERS
+        keeps_length_for_users = std::exchange( source.keeps_length_for_users , {} );
+#   endif
+        maximum_size           = std::exchange( source.maximum_size           , {} );
 #   ifdef __linux__
-        ephemeral_         = std::exchange( source.ephemeral_        , {} );
+        ephemeral_             = std::exchange( source.ephemeral_             , {} );
 #   endif
         return *this;
     }
@@ -103,10 +109,16 @@ struct [[ clang::trivial_abi ]] mapping
     // override Handle operator bool to allow for anonymous mappings
     explicit operator bool() const noexcept { return posix::handle::operator bool() || is_anonymous(); }
 
-    flags::viewing view_mapping_flags{};
-    std  ::size_t  maximum_size      {};
+    flags::viewing view_mapping_flags    {};
+#if PSI_VM_FILE_USERS
+    // A shrink leaves the file length alone while the file has users (see
+    // mappable_objects/file/users.hpp). Fits in the padding before
+    // maximum_size.
+    bool           keeps_length_for_users{};
+#endif
+    std  ::size_t  maximum_size          {};
 #ifdef __linux__
-    bool           ephemeral_        {}; // memfd: fd-backed but not on-disk (fits in size_t padding)
+    bool           ephemeral_            {}; // memfd: fd-backed but not on-disk (fits in size_t padding)
 #endif
 }; // struct mapping
 

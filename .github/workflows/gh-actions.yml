@@ -25,6 +25,11 @@ jobs:
           - { os: ubuntu-latest,  name: GCC,         cc: gcc,    cxx: g++,     gen: '-G Ninja', container: 'gcc:15' }
           - { os: macos-26,       name: Apple-Clang, cc: clang,  cxx: clang++, gen: '-G Ninja' }
         build_type: [Debug, Release]
+        # The optional users of a file (PSI_VM_FILE_USERS): one job per system.
+        include:
+          - { build_type: Release, config: { os: ubuntu-latest, name: Clang file users,       cc: clang, cxx: clang++, gen: '-G Ninja', options: '-DPSI_VM_FILE_USERS=ON' } }
+          - { build_type: Release, config: { os: windows-2025,  name: Clang-CL file users,    cc: msvc,  cxx: msvc,    gen: '-T ClangCL', options: '-DPSI_VM_FILE_USERS=ON' } }
+          - { build_type: Release, config: { os: macos-26,      name: Apple-Clang file users, cc: clang, cxx: clang++, gen: '-G Ninja', options: '-DPSI_VM_FILE_USERS=ON' } }
 
     steps:
     - uses: actions/checkout@v4
@@ -32,20 +37,20 @@ jobs:
         submodules: true
 
     - name: Setup latest Xcode
-      if: matrix.config.name == 'Apple-Clang'
+      if: startsWith( matrix.config.name, 'Apple-Clang' )
       uses: maxim-lobanov/setup-xcode@v1
       with:
         xcode-version: latest
 
     - name: macOS homebrew git bug workaround
-      if: matrix.config.name == 'Apple-Clang'
+      if: startsWith( matrix.config.name, 'Apple-Clang' )
       run: |
         export PATH="/usr/bin:$PATH"
         which git
         git --version
 
     - name: Install LLVM/Clang
-      if: matrix.config.name == 'Clang'
+      if: matrix.config.name == 'Clang' || matrix.config.name == 'Clang file users'
       # https://apt.llvm.org
       env:
         LLVM_MAJOR: 23
@@ -87,6 +92,7 @@ jobs:
         -DCMAKE_C_COMPILER=${{ matrix.config.cc }}
         -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
         -DGitHubCIRun=true
+        ${{ matrix.config.options }}
         -S ${{ steps.strings.outputs.source-dir }}
 
     - name: Build

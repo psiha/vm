@@ -40,6 +40,14 @@
 #   define PSI_VM_POSIX_INLINE
 #endif // PSI_VM_POSIX_INLINE
 
+// -DPSI_VM_FILE_USERS=1 (CMake option PSI_VM_FILE_USERS): users of a file
+// another process owns (see mappable_objects/file/users.hpp). Off by default:
+// it adds a member to mapping and a check to file shrinks, so it must be
+// defined the same way for the whole program.
+#ifndef PSI_VM_FILE_USERS
+#   define PSI_VM_FILE_USERS 0
+#endif
+
 #define PSI_VM_DIR_IMPL_INCLUDE( include ) \
     BOOST_PP_STRINGIZE( PSI_VM_IMPL()/include() )
 
