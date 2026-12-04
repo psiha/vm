@@ -354,6 +354,39 @@ void prefetch_range( T const * const first, T const * const last ) noexcept
 template <typename T>
 inline constexpr std::size_t gallop_max_stride{ std::max<std::size_t>( 1, gallop_stride_bytes / sizeof( T ) ) };
 
+// The binary search that ends a gallop: the first position p in [first, last)
+// for which comp( *p, key ) does not hold or, when upper, for which
+// comp( key, *p ) holds. Ranges of up to bisect_select_size elements are
+// halved with a select instead of a branch. The branches of a binary search
+// mispredict about half of its steps on keys in runs or clusters, where
+// galloping is frequent: there merges of 4 byte keys took 0.83 to 0.95 times
+// as long with the selects (Zen 5, GCC and Clang). Longer ranges keep the
+// search with branches, whose dependent loads overlap. The select loses where
+// the branches predict well: with selects up to 64 elements, merges of keys
+// in runs took 0.61 to 0.75 times as long, but merges of 4 byte keys with a 1%
+// new run that overlaps only the end of the other run took 1.02 to 1.04 times
+// as long with GCC, and of random 4 byte keys with a 1% new run 1.03 times as
+// long with Clang.
+inline constexpr std::size_t bisect_select_size{ 32 };
+template <bool upper, typename T, typename Comparator>
+T * bisect( T * first, T * const last, T const & key, Comparator & comp ) noexcept
+{
+    auto size{ static_cast<std::size_t>( last - first ) };
+    if ( size > bisect_select_size ) {
+        if constexpr ( upper ) return std::upper_bound( first, last, key, comp );
+        else                   return std::lower_bound( first, last, key, comp );
+    }
+    if ( !size )
+        return first;
+    while ( size > 1 ) {
+        std::size_t const half{ size / 2 };
+        bool const before{ upper ? !comp( key, first[ half ] ) : comp( first[ half ], key ) };
+        first += PSI_VM_DETAIL_MERGE_UNPREDICTABLE( before ) ? half : 0;
+        size  -= half;
+    }
+    return first + ( upper ? !comp( key, *first ) : comp( *first, key ) );
+}
+
 // The first position p in [first, last) for which comp( *p, key ) does not
 // hold or, when upper, for which comp( key, *p ) holds, searched from first.
 template <bool upper, typename T, typename Comparator>
@@ -370,8 +403,8 @@ T * gallop( T * const first, T * const last, T const & key, Comparator & comp ) 
     }
     hi = std::min( hi, size );
     prefetch_range( first + lo, first + hi );
-    if constexpr ( upper ) return std::upper_bound( first + lo, first + hi, key, comp );
-    else                   return std::lower_bound( first + lo, first + hi, key, comp );
+    if constexpr ( upper ) return bisect<true >( first + lo, first + hi, key, comp );
+    else                   return bisect<false>( first + lo, first + hi, key, comp );
 }
 
 // The first position p in [first, last) for which comp( key, *p ) holds or,
@@ -391,8 +424,8 @@ T * gallop_back( T * const first, T * const last, T const & key, Comparator & co
     }
     hi = std::min( hi, size );
     prefetch_range( last - hi, last - lo );
-    if constexpr ( upper ) return std::upper_bound( last - hi, last - lo, key, comp );
-    else                   return std::lower_bound( last - hi, last - lo, key, comp );
+    if constexpr ( upper ) return bisect<true >( last - hi, last - lo, key, comp );
+    else                   return bisect<false>( last - hi, last - lo, key, comp );
 }
 
 // Swaps [first, last) with the range at other. Trivially copyable elements
