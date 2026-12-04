@@ -352,6 +352,19 @@ public:
     //! for memory-backed storage and on filesystems without sparse files.
     bool make_sparse() noexcept { return file_backed() && vm::make_sparse( mapping_.underlying_file() ); }
 
+#if PSI_VM_FILE_USERS
+    //! For a file that other processes map (see
+    //! mappable_objects/file/users.hpp): while the file has registered users
+    //! a shrink leaves the file as long as it is and lowers only the size the
+    //! storage records (the pages past it stay as slack, which a later
+    //! shrink_to_fit() hands back once the users are gone). Costs a lock
+    //! syscall on each shrink that would make the file shorter, and only for
+    //! storage that asked for it. Holds until the storage maps another file.
+    //! Exists only with PSI_VM_FILE_USERS.
+    void keep_file_length_for_users( bool const keep = true ) noexcept { mapping_.keeps_length_for_users = keep; }
+    [[ nodiscard ]] bool keeps_file_length_for_users() const noexcept { return mapping_.keeps_length_for_users; }
+#endif
+
     //! Deallocates the byte range [offset, offset + length) of the backing file
     //! (see vm::punch_hole()): it reads back as zeros through the mapping,
     //! takes no disk space and the container's size is unchanged. Only whole

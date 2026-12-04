@@ -16,6 +16,9 @@
 #include <psi/vm/align.hpp>
 #include <psi/vm/allocators/allocator_base.hpp> // detail::throw_bad_alloc
 #include <psi/vm/mapped_view/ops.hpp>
+#if PSI_VM_FILE_USERS
+#include <psi/vm/mappable_objects/file/users.hpp>
+#endif
 
 #include <psi/build/attributes.hpp>
 
@@ -256,7 +259,19 @@ void * mem_mapping::shrink_to_slow( std::size_t const target_size ) noexcept( ma
     // length would not actually be smaller the resize is skipped outright,
     // which also spares the syscall for the common small-shrink case.
     auto const new_file_length{ file_length_for( storage_size ) };
+#if PSI_VM_FILE_USERS
+    auto       resize_file    { new_file_length < current_file_length };
+    // Storage whose file other processes map leaves its length alone while
+    // the file has users, and keeps them from registering while it shrinks.
+    auto       users_excluded { false };
+    if ( resize_file && mapping_.keeps_length_for_users ) [[ unlikely ]]
+    {
+        users_excluded = exclude_file_users( mapping_.underlying_file() );
+        resize_file    = users_excluded;
+    }
+#else
     auto const resize_file    { new_file_length < current_file_length };
+#endif
     if constexpr ( mapping::views_downsizeable )
     {
         view_.shrink( storage_size );
@@ -265,7 +280,14 @@ void * mem_mapping::shrink_to_slow( std::size_t const target_size ) noexcept( ma
     }
     else
     {
+#   if PSI_VM_FILE_USERS
+        // The file cannot be made shorter while the view is mapped. The view
+        // can already have the target size when an earlier shrink left the
+        // file long (it had users).
+        auto const do_unmap{ resize_file || ( view_.size() != storage_size ) };
+#   else
         auto const do_unmap{ view_.size() != storage_size };
+#   endif
         if ( do_unmap )
             view_.unmap();
         if ( resize_file )
@@ -273,6 +295,10 @@ void * mem_mapping::shrink_to_slow( std::size_t const target_size ) noexcept( ma
         if ( do_unmap )
             view_ = extendable_mapped_view::map( mapping_, 0, storage_size );
     }
+#if PSI_VM_FILE_USERS
+    if ( users_excluded )
+        readmit_file_users( mapping_.underlying_file() );
+#endif
     return attached_data();
 }
 
