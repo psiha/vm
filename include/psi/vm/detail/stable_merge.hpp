@@ -520,12 +520,40 @@ constexpr merge_loop loop_of( std::size_t const ratio ) noexcept
                                                                   merge_loop::similar;
 }
 
+// With Clang, the floating run of elements larger than branchless_size uses
+// the loop of similar runs where the buffered merges use the plain loop. The
+// floating run does not gallop over runs, and the plain loop still counts the
+// length of runs: merges of 16 byte keys with 64 distinct keys, a 10% new run
+// and a buffer of half of it took 1.06 to 1.08 times as long with the plain
+// loop as with the loop of similar runs (Zen 5; on Zen 4 the plain loop took
+// 12% more instructions and left 12 times as many dispatch slots empty in the
+// frontend). At the ratios of the block step loop the
+// floating run keeps the plain loop: there the loop of similar runs made
+// merges of 64 byte elements with a 99% new run 1.03 to 1.06 times slower.
+// So does a comparator that calls (see calls_to_compare): through a pointer
+// to a function, the merge of 16 byte keys with a 10% new run and a buffer of
+// half of it took 1.18 times as long with the loop of similar runs. GCC keeps
+// the plain loop: its shape of the loop of similar runs (see forwards_loop)
+// made merges of 16 byte keys with a 10% new run 1.12 to 1.14 times slower at
+// the ratios of the floating run.
+#if defined( __clang__ )
+template <typename T, typename Comparator>
+inline constexpr bool floating_similar{ !gallops_over_runs<T> && !calls_to_compare<Comparator> };
+#else
+template <typename T, typename Comparator>
+inline constexpr bool floating_similar{ false };
+#endif
+
 // The loop of the floating run: no block steps (see merge_right_floating).
 template <typename T, typename Comparator>
 constexpr merge_loop floating_loop_of( std::size_t const ratio ) noexcept
 {
     merge_loop const loop{ loop_of<T, Comparator>( ratio ) };
-    return loop == merge_loop::block_step ? merge_loop::plain : loop;
+    if ( loop == merge_loop::block_step )
+        return merge_loop::plain;
+    if ( loop == merge_loop::plain && floating_similar<T, Comparator> )
+        return merge_loop::similar;
+    return loop;
 }
 
 // The positions of a merge loop. The loops keep their positions in local
@@ -728,8 +756,8 @@ PSI_VM_DETAIL_MERGE_INLINE positions<T> merge_forwards( T * left, T * const left
         switch ( loop ) {
             case merge_loop::gallop    : return merge_forwards_of<merge_loop::gallop    >( left, leftEnd, right, last, out, comp, chunk );
             case merge_loop::block_step: return merge_forwards_of<merge_loop::block_step>( left, leftEnd, right, last, out, comp, chunk );
-            case merge_loop::branchless: if constexpr (  uses_branchless<T> ) return merge_forwards_of<merge_loop::branchless>( left, leftEnd, right, last, out, comp, chunk ); break;
-            case merge_loop::similar   : if constexpr ( !uses_branchless<T> ) return merge_forwards_of<merge_loop::similar   >( left, leftEnd, right, last, out, comp, chunk ); break;
+            case merge_loop::branchless: if constexpr (  uses_branchless<T>                                     ) return merge_forwards_of<merge_loop::branchless>( left, leftEnd, right, last, out, comp, chunk ); break;
+            case merge_loop::similar   : if constexpr ( !uses_branchless<T> || floating_similar<T, Comparator> ) return merge_forwards_of<merge_loop::similar   >( left, leftEnd, right, last, out, comp, chunk ); break;
             default: break;
         }
         return merge_forwards_of<merge_loop::plain>( left, leftEnd, right, last, out, comp, chunk );
@@ -887,8 +915,8 @@ PSI_VM_DETAIL_MERGE_INLINE positions<T> merge_backwards( T * const first, T * le
         switch ( loop ) {
             case merge_loop::gallop    : return merge_backwards_of<merge_loop::gallop    >( first, left, rightBegin, right, out, comp, chunk );
             case merge_loop::block_step: return merge_backwards_of<merge_loop::block_step>( first, left, rightBegin, right, out, comp, chunk );
-            case merge_loop::branchless: if constexpr (  uses_branchless<T> ) return merge_backwards_of<merge_loop::branchless>( first, left, rightBegin, right, out, comp, chunk ); break;
-            case merge_loop::similar   : if constexpr ( !uses_branchless<T> ) return merge_backwards_of<merge_loop::similar   >( first, left, rightBegin, right, out, comp, chunk ); break;
+            case merge_loop::branchless: if constexpr (  uses_branchless<T>                                     ) return merge_backwards_of<merge_loop::branchless>( first, left, rightBegin, right, out, comp, chunk ); break;
+            case merge_loop::similar   : if constexpr ( !uses_branchless<T> || floating_similar<T, Comparator> ) return merge_backwards_of<merge_loop::similar   >( first, left, rightBegin, right, out, comp, chunk ); break;
             default: break;
         }
         return merge_backwards_of<merge_loop::plain>( first, left, rightBegin, right, out, comp, chunk );
