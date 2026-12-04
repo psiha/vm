@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -176,6 +177,100 @@ TEST( file_users, a_registration_is_seen_by_the_owner_until_it_ends_or_its_file_
     reader.close();
     EXPECT_FALSE( file_has_users( owner ) ) << "closing the registered file ends the registration";
 }
+
+
+// An open file is registered or it is not, on every system: registering it
+// again changes nothing, and one unregister ends the registration.
+TEST( file_users, registering_an_open_file_twice_is_one_registration )
+{
+    scoped_file const file{ "test_file_users_twice.bin" };
+    auto owner{ create_file( file.path, create_rw_file_flags( flags::named_object_construction_policy::create_new_or_truncate_existing ) ) };
+    ASSERT_TRUE( set_size( owner, 4096 )().succeeded() );
+
+    auto reader{ open_for_reading( file.path ) };
+    ASSERT_TRUE( register_file_user( reader )().succeeded() );
+    ASSERT_TRUE( register_file_user( reader )().succeeded() );
+    unregister_file_user( reader );
+    EXPECT_FALSE( file_has_users( owner ) );
+    ASSERT_TRUE ( exclude_file_users( owner ) );
+    readmit_file_users( owner );
+}
+
+
+// Asking whether a file has users, also through the registered open file
+// itself, leaves the registration in place.
+TEST( file_users, asking_whether_the_file_has_users_keeps_a_registration )
+{
+    scoped_file const file{ "test_file_users_ask.bin" };
+    auto owner{ create_file( file.path, create_rw_file_flags( flags::named_object_construction_policy::create_new_or_truncate_existing ) ) };
+    ASSERT_TRUE( set_size( owner, 4096 )().succeeded() );
+
+    auto reader{ open_for_reading( file.path ) };
+    ASSERT_TRUE( register_file_user( reader )().succeeded() );
+    static_cast<void>( file_has_users( reader ) );
+    EXPECT_TRUE ( file_has_users    ( owner ) );
+    EXPECT_FALSE( exclude_file_users( owner ) );
+}
+
+
+// A reader that registers while the owner holds the exclusive lock waits for
+// the owner to let go, and then holds a registration.
+TEST( file_users, a_reader_waits_while_the_owner_shrinks )
+{
+    scoped_file const file{ "test_file_users_wait.bin" };
+    auto owner{ create_file( file.path, create_rw_file_flags( flags::named_object_construction_policy::create_new_or_truncate_existing ) ) };
+    ASSERT_TRUE( set_size( owner, 4096 )().succeeded() );
+    ASSERT_TRUE( exclude_file_users( owner ) );
+
+    auto reader{ open_for_reading( file.path ) };
+    std::atomic<bool> started   { false };
+    std::atomic<bool> registered{ false };
+    std::thread waiter{ [ &reader, &started, &registered ]{ started = true; registered = register_file_user( reader )().succeeded(); } };
+    ASSERT_TRUE( eventually( [ & ]{ return started.load(); } ) );
+    std::this_thread::sleep_for( std::chrono::milliseconds{ 100 } );
+    EXPECT_FALSE( registered ) << "the reader registered while the owner held the exclusive lock";
+
+    readmit_file_users( owner );
+    waiter.join();
+    EXPECT_TRUE( registered );
+    EXPECT_TRUE( file_has_users( owner ) );
+}
+
+#ifdef _WIN32
+// A registration of a file opened for overlapped I/O that has to wait ends
+// only when it gets the lock, not when other I/O on the same handle completes.
+TEST( file_users, a_waiting_registration_of_an_overlapped_handle_ignores_other_io )
+{
+    scoped_file const file{ "test_file_users_overlapped.bin" };
+    auto owner{ create_file( file.path, create_rw_file_flags( flags::named_object_construction_policy::create_new_or_truncate_existing ) ) };
+    ASSERT_TRUE( set_size( owner, 4096 )().succeeded() );
+    ASSERT_TRUE( exclude_file_users( owner ) );
+
+    auto const reader{ ::CreateFileA( file.path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr ) };
+    ASSERT_NE( reader, INVALID_HANDLE_VALUE );
+    std::atomic<bool> started   { false };
+    std::atomic<int>  registered{ -1 };
+    std::thread waiter{ [ reader, &started, &registered ]{ started = true; registered = register_file_user( file_handle::reference{ reader } )().succeeded(); } };
+    ASSERT_TRUE( eventually( [ & ]{ return started.load(); } ) );
+    std::this_thread::sleep_for( std::chrono::milliseconds{ 100 } );
+
+    // A read without an event of its own: its completion signals the handle.
+    char       bytes[ 16 ];
+    OVERLAPPED read{};
+    DWORD      read_size;
+    if ( !::ReadFile( reader, bytes, sizeof( bytes ), nullptr, &read ) )
+        ASSERT_EQ( ::GetLastError(), static_cast<DWORD>( ERROR_IO_PENDING ) );
+    ASSERT_TRUE( ::GetOverlappedResult( reader, &read, &read_size, TRUE ) );
+    std::this_thread::sleep_for( std::chrono::milliseconds{ 100 } );
+    EXPECT_EQ( registered, -1 ) << "the registration ended before it got the lock";
+
+    readmit_file_users( owner );
+    waiter.join();
+    EXPECT_EQ( registered, 1 );
+    EXPECT_TRUE( file_has_users( owner ) );
+    ::CloseHandle( reader );
+}
+#endif
 
 
 // Opted-in storage leaves its file as long as it is while the file has a user,

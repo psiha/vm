@@ -46,31 +46,52 @@ namespace
     constexpr std::uint64_t user_byte{ ( std::uint64_t{ 1 } << 63 ) - 2 };
 
 #if defined( _WIN32 )
-    OVERLAPPED user_byte_position() noexcept
+    OVERLAPPED user_byte_position( HANDLE const event = nullptr ) noexcept
     {
         OVERLAPPED position{};
         position.Offset     = static_cast<DWORD>( user_byte       );
         position.OffsetHigh = static_cast<DWORD>( user_byte >> 32 );
+        position.hEvent     = event;
         return position;
     }
 
     bool lock_user_byte( HANDLE const file, DWORD const flags ) noexcept
     {
         auto position{ user_byte_position() };
-        if ( ::LockFileEx( file, flags, 0, 1, 0, &position ) )
+        if ( ::LockFileEx( file, flags | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &position ) )
             return true;
-        // A file opened for overlapped I/O answers a lock that has to wait
-        // with ERROR_IO_PENDING.
+        if ( ( flags & LOCKFILE_FAIL_IMMEDIATELY ) || ( ::GetLastError() != ERROR_LOCK_VIOLATION ) )
+            return false;
+        // A lock that has to wait waits on an event of its own. A file opened
+        // for overlapped I/O answers it with ERROR_IO_PENDING, and a wait on
+        // the file handle would also end when other I/O on it completes.
+        auto const event{ ::CreateEventW( nullptr, TRUE, FALSE, nullptr ) };
+        if ( !event ) [[ unlikely ]]
+            return false;
+        position = user_byte_position( event );
         DWORD unused;
-        return ( ::GetLastError() == ERROR_IO_PENDING ) && ::GetOverlappedResult( file, &position, &unused, TRUE );
+        auto const locked
+        {
+            ::LockFileEx( file, flags, 0, 1, 0, &position ) ||
+            ( ( ::GetLastError() == ERROR_IO_PENDING ) && ::GetOverlappedResult( file, &position, &unused, TRUE ) )
+        };
+        ::CloseHandle( event );
+        return locked;
     }
 
+    // Locks taken by one handle on the same byte stack: unlock them all.
     void unlock_user_byte( HANDLE const file ) noexcept
     {
-        auto position{ user_byte_position() };
-        ::UnlockFileEx( file, 0, 1, 0, &position );
+        for ( ;; )
+        {
+            auto position{ user_byte_position() };
+            if ( !::UnlockFileEx( file, 0, 1, 0, &position ) )
+                break;
+        }
     }
 #elif defined( F_OFD_SETLK )
+    static_assert( sizeof( off_t ) == 8, "the user byte needs a 64 bit off_t" );
+
     int lock_user_byte( int const fd, int const command, short const type ) noexcept
     {
         struct flock lock{};
@@ -83,6 +104,8 @@ namespace
         return result;
     }
 #else // flock(): the whole file
+    static_assert( sizeof( off_t ) == 8, "the user byte needs a 64 bit off_t" );
+
     int flock_retrying( int const fd, int const operation ) noexcept
     {
         int result;
@@ -131,22 +154,30 @@ void readmit_file_users( file_handle::reference const file ) noexcept { unregist
 
 bool file_has_users( file_handle::const_reference const file ) noexcept
 {
-#if defined( F_OFD_GETLK ) && !defined( _WIN32 )
-    struct flock lock{};
-    lock.l_type   = F_WRLCK;
-    lock.l_whence = SEEK_SET;
-    lock.l_start  = static_cast<off_t>( user_byte );
-    lock.l_len    = 1;
-    if ( ::fcntl( file.value, F_OFD_GETLK, &lock ) != 0 )
-        return true; // cannot tell: assume there are users
-    return lock.l_type != F_UNLCK;
-#else
-    // Taking and dropping the exclusive lock changes nothing the caller sees.
+#if defined( _WIN32 )
+    // Taking and dropping the exclusive lock changes nothing the caller sees:
+    // it cannot be taken over a shared lock of the same handle.
     file_handle::reference const probe{ file.value };
     if ( !exclude_file_users( probe ) )
         return true;
     readmit_file_users( probe );
     return false;
+#else
+    // Only asks: a flock() of the exclusive lock would first drop a shared
+    // lock the open file holds. On the BSDs F_GETLK sees flock() locks too.
+#   if defined( F_OFD_GETLK )
+    auto const command{ F_OFD_GETLK };
+#   else
+    auto const command{ F_GETLK };
+#   endif
+    struct flock lock{};
+    lock.l_type   = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    lock.l_start  = static_cast<off_t>( user_byte );
+    lock.l_len    = 1;
+    if ( ::fcntl( file.value, command, &lock ) != 0 )
+        return true; // cannot tell: assume there are users
+    return lock.l_type != F_UNLCK;
 #endif
 }
 
