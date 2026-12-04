@@ -272,26 +272,25 @@ void * mem_mapping::shrink_to_slow( std::size_t const target_size ) noexcept( ma
 #else
     auto const resize_file    { new_file_length < current_file_length };
 #endif
+    // A file that cannot get shorter keeps its length, as it does while it has
+    // users: Windows refuses while any process still maps a view of it. The
+    // pages past the storage size stay as slack for a later shrink_to_fit().
     if constexpr ( mapping::views_downsizeable )
     {
         view_.shrink( storage_size );
         if ( resize_file )
-            set_size( mapping_, new_file_length )().assume_succeeded();
+            set_size( mapping_, new_file_length ).ignore_failure();
     }
     else
     {
-#   if PSI_VM_FILE_USERS
         // The file cannot be made shorter while the view is mapped. The view
         // can already have the target size when an earlier shrink left the
-        // file long (it had users).
+        // file long.
         auto const do_unmap{ resize_file || ( view_.size() != storage_size ) };
-#   else
-        auto const do_unmap{ view_.size() != storage_size };
-#   endif
         if ( do_unmap )
             view_.unmap();
         if ( resize_file )
-            set_size( mapping_, new_file_length )().assume_succeeded();
+            set_size( mapping_, new_file_length ).ignore_failure();
         if ( do_unmap )
             view_ = extendable_mapped_view::map( mapping_, 0, storage_size );
     }

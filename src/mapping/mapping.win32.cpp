@@ -65,14 +65,19 @@ err::fallible_result<void, nt::error> set_size( mapping & the_mapping, std::uint
             BOOST_ASSERT( ntsz.QuadPart == static_cast<LONGLONG>( get_size( the_mapping ) ) );
             auto const underlying_file{ the_mapping.underlying_file() };
             win32::handle & mapping_handle{ the_mapping };
-            mapping_handle.close(); // no strong guarantee :/
+            mapping_handle.close(); // the file cannot get shorter while a section of it is open
             auto const file_resize_result{ set_size( underlying_file, new_size )() };
-            if ( !file_resize_result )
-                return nt::error/*...mrmlj...*/( file_resize_result.error().get() ); // TODO fully move to NativeNT API https://cpp.hotexamples.com/examples/-/-/NtSetInformationFile/cpp-ntsetinformationfile-function-examples.html
-            auto const new_mapping_handle{ impl::create_mapping_impl::map_file( underlying_file, the_mapping.ap, the_mapping.view_mapping_flags.page_protection, new_size ) };
-            mapping_handle.reset( new_mapping_handle );
-            if ( !the_mapping )
+            // Windows refuses to make a file shorter while any process still
+            // maps a view of it (ERROR_USER_MAPPED_FILE), and a view outlives
+            // the handles it was made through. The section is then made again
+            // at the length the file kept, so the mapping stays usable.
+            auto const resized     { file_resize_result.succeeded() };
+            auto const section_size{ resized ? new_size : static_cast<std::uint64_t>( ntsz.QuadPart ) };
+            mapping_handle.reset( impl::create_mapping_impl::map_file( underlying_file, the_mapping.ap, the_mapping.view_mapping_flags.page_protection, section_size ) );
+            if ( !the_mapping ) [[ unlikely ]]
                 return nt::error/*...mrmlj...*/( err::last_win32_error::get() );
+            if ( !resized ) [[ unlikely ]]
+                return nt::error/*...mrmlj...*/( file_resize_result.error().value ); // TODO fully move to NativeNT API https://cpp.hotexamples.com/examples/-/-/NtSetInformationFile/cpp-ntsetinformationfile-function-examples.html
         }
     }
     else
