@@ -627,19 +627,40 @@ PSI_VM_DETAIL_MERGE_INLINE positions<T> forwards_loop( T * left, T * const leftE
             *out++ = std::move( *left++ );
         }
     } else if constexpr ( loop == merge_loop::similar ) {
-        // Runs of similar lengths of elements larger than branchless_size:
-        // a plain loop with the end check in one branch only, so that it
-        // stays a loop with branches. On random keys it took 0.9 to 0.95 of
-        // the time of the inner loop below (Zen 5, Clang and GCC).
+        // Runs of similar lengths of elements larger than branchless_size: a
+        // loop with branches that checks the end of only the run that runs
+        // out. On random keys it took 0.9 to 0.95 of the time of the plain
+        // loop below, which also counts the length of runs (Zen 5, Clang and
+        // GCC). Each path through the loop should end in a single taken
+        // branch, as the processor fetches fewer instructions per cycle
+        // across taken branches. Written as one loop with an if, GCC gave one
+        // of the two paths a jump forwards and a jump back per element, and
+        // merges of 16 byte keys with many equal keys or with runs took 1.06
+        // to 1.13 times as long (Zen 5; on Zen 4 the frontend left 20 times
+        // as many dispatch slots empty). GCC needs an inner loop over each
+        // run for one taken branch per element. Clang gets it with an inner
+        // loop over the run that does not run out, and with an inner loop
+        // over each run it merged random keys 1.03 to 1.04 times slower.
+#if defined( __clang__ )
         for ( ;; ) {
-            if ( comp( *right, *left ) ) {
+            while ( !comp( *right, *left ) )
+                *out++ = std::move( *left++ );
+            *out++ = std::move( *right++ );
+            if ( right == last )
+                break;
+        }
+#else
+        for ( ;; ) {
+            while ( comp( *right, *left ) ) {
                 *out++ = std::move( *right++ );
                 if ( right == last )
-                    break;
-            } else {
-                *out++ = std::move( *left++ );
+                    return { left, right, out };
             }
+            do
+                *out++ = std::move( *left++ );
+            while ( !comp( *right, *left ) );
         }
+#endif
     } else if constexpr ( gallops_over_runs<T> ) {
         T * runStart{ right };
         while ( right != last ) {
@@ -787,15 +808,26 @@ PSI_VM_DETAIL_MERGE_INLINE positions<T> backwards_loop( T * const first, T * lef
             *--out = std::move( *--right );
         }
     } else if constexpr ( loop == merge_loop::similar ) {
+#if defined( __clang__ )
         for ( ;; ) {
-            if ( comp( right[ -1 ], left[ -1 ] ) ) {
+            while ( !comp( right[ -1 ], left[ -1 ] ) )
+                *--out = std::move( *--right );
+            *--out = std::move( *--left );
+            if ( left == first )
+                break;
+        }
+#else
+        for ( ;; ) {
+            while ( comp( right[ -1 ], left[ -1 ] ) ) {
                 *--out = std::move( *--left );
                 if ( left == first )
-                    break;
-            } else {
-                *--out = std::move( *--right );
+                    return { left, right, out };
             }
+            do
+                *--out = std::move( *--right );
+            while ( !comp( right[ -1 ], left[ -1 ] ) );
         }
+#endif
     } else if constexpr ( gallops_over_runs<T> ) {
         T * runStart{ left };
         while ( left != first ) {
