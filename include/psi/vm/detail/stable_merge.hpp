@@ -556,6 +556,17 @@ constexpr merge_loop floating_loop_of( std::size_t const ratio ) noexcept
     return loop;
 }
 
+// The shape of the loop of similar runs (see forwards_loop): an inner loop
+// over the run that does not run out (Clang, and GCC with a comparator that
+// calls), or an inner loop over each run (GCC).
+#if defined( __clang__ )
+template <typename Comparator>
+inline constexpr bool similar_inner_loop_over_one_run{ true };
+#else
+template <typename Comparator>
+inline constexpr bool similar_inner_loop_over_one_run{ calls_to_compare<Comparator> };
+#endif
+
 // The positions of a merge loop. The loops keep their positions in local
 // variables and the galloping returns them by value: a lambda that captured
 // the positions by reference made Clang load and store them through memory in
@@ -669,26 +680,31 @@ PSI_VM_DETAIL_MERGE_INLINE positions<T> forwards_loop( T * left, T * const leftE
         // run for one taken branch per element. Clang gets it with an inner
         // loop over the run that does not run out, and with an inner loop
         // over each run it merged random keys 1.03 to 1.04 times slower.
-#if defined( __clang__ )
-        for ( ;; ) {
-            while ( !comp( *right, *left ) )
-                *out++ = std::move( *left++ );
-            *out++ = std::move( *right++ );
-            if ( right == last )
-                break;
-        }
-#else
-        for ( ;; ) {
-            while ( comp( *right, *left ) ) {
+        // Through a comparator that calls, GCC also gets the inner loop over
+        // the run that does not run out: with an inner loop over each run,
+        // merges of 16 byte keys with a 50% new run through a pointer to a
+        // function took 1.03 to 1.06 times as long as with one loop with an
+        // if, and 0.97 to 0.99 times with the inner loop over one run.
+        if constexpr ( similar_inner_loop_over_one_run<Comparator> ) {
+            for ( ;; ) {
+                while ( !comp( *right, *left ) )
+                    *out++ = std::move( *left++ );
                 *out++ = std::move( *right++ );
                 if ( right == last )
-                    return { left, right, out };
+                    break;
             }
-            do
-                *out++ = std::move( *left++ );
-            while ( !comp( *right, *left ) );
+        } else {
+            for ( ;; ) {
+                while ( comp( *right, *left ) ) {
+                    *out++ = std::move( *right++ );
+                    if ( right == last )
+                        return { left, right, out };
+                }
+                do
+                    *out++ = std::move( *left++ );
+                while ( !comp( *right, *left ) );
+            }
         }
-#endif
     } else if constexpr ( gallops_over_runs<T> ) {
         T * runStart{ right };
         while ( right != last ) {
@@ -836,26 +852,26 @@ PSI_VM_DETAIL_MERGE_INLINE positions<T> backwards_loop( T * const first, T * lef
             *--out = std::move( *--right );
         }
     } else if constexpr ( loop == merge_loop::similar ) {
-#if defined( __clang__ )
-        for ( ;; ) {
-            while ( !comp( right[ -1 ], left[ -1 ] ) )
-                *--out = std::move( *--right );
-            *--out = std::move( *--left );
-            if ( left == first )
-                break;
-        }
-#else
-        for ( ;; ) {
-            while ( comp( right[ -1 ], left[ -1 ] ) ) {
+        if constexpr ( similar_inner_loop_over_one_run<Comparator> ) {
+            for ( ;; ) {
+                while ( !comp( right[ -1 ], left[ -1 ] ) )
+                    *--out = std::move( *--right );
                 *--out = std::move( *--left );
                 if ( left == first )
-                    return { left, right, out };
+                    break;
             }
-            do
-                *--out = std::move( *--right );
-            while ( !comp( right[ -1 ], left[ -1 ] ) );
+        } else {
+            for ( ;; ) {
+                while ( comp( right[ -1 ], left[ -1 ] ) ) {
+                    *--out = std::move( *--left );
+                    if ( left == first )
+                        return { left, right, out };
+                }
+                do
+                    *--out = std::move( *--right );
+                while ( !comp( right[ -1 ], left[ -1 ] ) );
+            }
         }
-#endif
     } else if constexpr ( gallops_over_runs<T> ) {
         T * runStart{ left };
         while ( left != first ) {
