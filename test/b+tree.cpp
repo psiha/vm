@@ -3163,6 +3163,12 @@ TEST( bp_tree, aggregate_keys )
     std::array const more{ extent{ .offset = 30, .size = 2 }, extent{ .offset = 20, .size = 4 } };
     EXPECT_EQ( tree.insert( more ), 2U );
 
+    // A one-key range takes the single-key insert: an equivalent key the tree
+    // holds is skipped, and the count says so.
+    EXPECT_EQ( tree.insert       ( std::array{ extent{ .offset = 30, .size = 2 } } ), 0U );
+    EXPECT_EQ( tree.insert_unique( std::array{ extent{ .offset = 40, .size = 1 } } ), 1U );
+    EXPECT_TRUE( tree.erase( extent{ .offset = 40, .size = 1 } ) );
+
     EXPECT_TRUE( tree.contains( extent{ .offset = 20, .size = 4 } ) );
     EXPECT_TRUE( std::ranges::equal( tree, std::array{
         extent{ .offset = 30, .size = 2 }, extent{ .offset = 10, .size = 4 }, extent{ .offset = 20, .size = 4 }, extent{ .offset = 0, .size = 9 }
