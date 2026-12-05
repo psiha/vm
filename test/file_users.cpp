@@ -236,6 +236,59 @@ TEST( file_users, a_reader_waits_while_the_owner_shrinks )
     EXPECT_TRUE( file_has_users( owner ) );
 }
 
+// A registration with a deadline gives up while the owner holds the exclusive
+// lock past it, and gets the registration when the owner lets go before it.
+TEST( file_users, a_registration_with_a_deadline_waits_only_until_the_deadline )
+{
+    using namespace std::chrono_literals;
+    using enum file_user_registration_result;
+    scoped_file const file{ "test_file_users_deadline.bin" };
+    auto owner{ create_file( file.path, create_rw_file_flags( flags::named_object_construction_policy::create_new_or_truncate_existing ) ) };
+    ASSERT_TRUE( set_size( owner, 4096 )().succeeded() );
+    ASSERT_TRUE( exclude_file_users( owner ) );
+
+    auto reader{ open_for_reading( file.path ) };
+    EXPECT_EQ( try_register_file_user( reader ), excluded );
+    auto const start{ std::chrono::steady_clock::now() };
+    EXPECT_EQ( try_register_file_user( reader, start + 50ms ), excluded );
+    EXPECT_GE( std::chrono::steady_clock::now() - start, 50ms );
+
+    std::thread owner_lets_go{ [ &owner ]{ std::this_thread::sleep_for( 50ms ); readmit_file_users( owner ); } };
+    EXPECT_EQ( try_register_file_user( reader, std::chrono::steady_clock::now() + 10s ), registered );
+    owner_lets_go.join();
+    EXPECT_TRUE( file_has_users( owner ) );
+}
+
+
+// A registration guard ends the registration with its scope; a released one
+// lasts until its open file is closed.
+TEST( file_users, a_registration_guard_ends_the_registration_with_its_scope )
+{
+    scoped_file const file{ "test_file_users_guard.bin" };
+    auto owner{ create_file( file.path, create_rw_file_flags( flags::named_object_construction_policy::create_new_or_truncate_existing ) ) };
+    ASSERT_TRUE( set_size( owner, 4096 )().succeeded() );
+
+    auto reader{ open_for_reading( file.path ) };
+    {
+        ASSERT_EQ( try_register_file_user( reader ), file_user_registration_result::registered );
+        file_user_registration registration{ reader };
+        EXPECT_TRUE( file_has_users( owner ) );
+        auto moved{ std::move( registration ) };
+        EXPECT_FALSE( registration );
+        EXPECT_TRUE ( file_has_users( owner ) );
+    }
+    EXPECT_FALSE( file_has_users( owner ) );
+
+    {
+        ASSERT_TRUE( register_file_user( reader )().succeeded() );
+        file_user_registration registration{ reader };
+        registration.release();
+    }
+    EXPECT_TRUE( file_has_users( owner ) );
+    reader.close();
+    EXPECT_FALSE( file_has_users( owner ) );
+}
+
 #ifdef _WIN32
 // A registration of a file opened for overlapped I/O that has to wait ends
 // only when it gets the lock, not when other I/O on the same handle completes.

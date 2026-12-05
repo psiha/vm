@@ -32,7 +32,10 @@
 #include <cerrno>
 #endif
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <thread>
 //------------------------------------------------------------------------------
 namespace psi::vm
 {
@@ -128,6 +131,44 @@ err::fallible_result<void, error> register_file_user( file_handle::reference con
     return error{};
 }
 
+namespace
+{
+    file_user_registration_result try_register_once( file_handle::reference const file ) noexcept
+    {
+        using enum file_user_registration_result;
+#if defined( _WIN32 )
+        if ( lock_user_byte( file, LOCKFILE_FAIL_IMMEDIATELY ) )
+            return registered;
+        return ( ::GetLastError() == ERROR_LOCK_VIOLATION ) ? excluded : failed;
+#elif defined( F_OFD_SETLK )
+        if ( lock_user_byte( file, F_OFD_SETLK, F_RDLCK ) == 0 )
+            return registered;
+        return ( ( errno == EAGAIN ) || ( errno == EACCES ) ) ? excluded : failed;
+#else
+        if ( flock_retrying( file, LOCK_SH | LOCK_NB ) == 0 )
+            return registered;
+        return ( errno == EWOULDBLOCK ) ? excluded : failed;
+#endif
+    }
+} // anonymous namespace
+
+file_user_registration_result try_register_file_user( file_handle::reference const file, std::chrono::steady_clock::time_point const deadline ) noexcept
+{
+    // The owner holds the exclusive lock for the length of one shrink: ask
+    // again after a pause that doubles up to a limit.
+    using namespace std::chrono_literals;
+    for ( std::chrono::steady_clock::duration pause{ 1ms }; ; pause = std::min<std::chrono::steady_clock::duration>( pause * 2, 64ms ) )
+    {
+        auto const result{ try_register_once( file ) };
+        if ( result != file_user_registration_result::excluded )
+            return result;
+        auto const now{ std::chrono::steady_clock::now() };
+        if ( now >= deadline )
+            return result;
+        std::this_thread::sleep_for( std::min( pause, deadline - now ) );
+    }
+}
+
 void unregister_file_user( file_handle::reference const file ) noexcept
 {
 #if defined( _WIN32 )
@@ -151,6 +192,12 @@ bool exclude_file_users( file_handle::reference const file ) noexcept
 }
 
 void readmit_file_users( file_handle::reference const file ) noexcept { unregister_file_user( file ); }
+
+void file_user_registration::end() noexcept
+{
+    if ( *this )
+        unregister_file_user( std::exchange( file_, file_handle::invalid_value ) );
+}
 
 bool file_has_users( file_handle::const_reference const file ) noexcept
 {

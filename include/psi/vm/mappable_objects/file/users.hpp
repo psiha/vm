@@ -21,6 +21,10 @@
 
 #include <psi/err/fallible_result.hpp>
 
+#include <chrono>
+#include <cstdint>
+#include <utility>
+
 #if !PSI_VM_FILE_USERS
 #   error "Users of a file need psi::vm built with PSI_VM_FILE_USERS (CMake option PSI_VM_FILE_USERS=ON)"
 #endif
@@ -88,14 +92,60 @@ namespace psi::vm
 //
 // Readers call register_file_user() before they read the file length and map
 // the file. It waits while the owner holds the exclusive lock, that is, for
-// the length of one shrink.
+// the length of one shrink. A reader that must not wait for ever (the owner
+// can stall while it holds the lock) uses try_register_file_user().
 
 //! Registers the open file as a user of the file. Waits while the owner is
 //! making the file shorter. Fails only on a system error (for example on a
 //! file system without locks).
 err::fallible_result<void, error> register_file_user( file_handle::reference ) noexcept;
+
+enum class file_user_registration_result : std::uint8_t
+{
+    registered, //!< the open file is registered
+    excluded,   //!< the owner held the exclusive lock until the deadline
+    failed      //!< a system error (for example a file system without locks)
+};
+
+//! Registers the open file like register_file_user(), but waits for the owner
+//! only until the deadline. The default deadline tries once, without waiting.
+[[ nodiscard ]] file_user_registration_result
+try_register_file_user( file_handle::reference, std::chrono::steady_clock::time_point deadline = {} ) noexcept;
+
 //! Ends a registration before the file is closed (closing it ends it too).
 void unregister_file_user( file_handle::reference ) noexcept;
+
+//! Ends the registration of an open file when it goes out of scope. It must
+//! not outlive the open file: close the file only after the registration
+//! ended or was released.
+class [[ nodiscard ]] file_user_registration
+{
+public:
+    file_user_registration() noexcept = default;
+    //! Takes over the registration the open file holds.
+    explicit file_user_registration( file_handle::reference const registered ) noexcept : file_{ registered.value } {}
+    //! A temporary open file closes before the registration ends.
+    explicit file_user_registration( file_handle && ) = delete;
+    file_user_registration( file_user_registration && other ) noexcept : file_{ std::exchange( other.file_, file_handle::invalid_value ) } {}
+    file_user_registration & operator=( file_user_registration && other ) noexcept
+    {
+        end();
+        file_ = std::exchange( other.file_, file_handle::invalid_value );
+        return *this;
+    }
+    ~file_user_registration() noexcept { end(); }
+
+    //! Ends the registration now.
+    void end() noexcept;
+    //! Leaves the registration to the open file, for example one handed to
+    //! another process: it ends when the open file is closed for good.
+    void release() noexcept { file_ = file_handle::invalid_value; }
+
+    explicit operator bool() const noexcept { return file_ != file_handle::invalid_value; }
+
+private:
+    file_handle::native_handle_t file_{ file_handle::invalid_value };
+}; // class file_user_registration
 
 //! Owner side: takes the exclusive lock if there are no users, without
 //! waiting. True means there are none and none can register until
