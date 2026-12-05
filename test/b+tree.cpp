@@ -3152,6 +3152,18 @@ namespace
     };
 } // anonymous namespace
 
+TEST( bp_tree, one_key_range_of_a_convertible_type )
+{
+    bptree_set<std::uint32_t> tree;
+    ASSERT_TRUE( tree.map_memory()().succeeded() );
+
+    // The element type is not the key type: the key is converted, not reinterpreted.
+    EXPECT_EQ( tree.insert( std::array<std::uint16_t, 1>{ 7 } ), 1U );
+    EXPECT_EQ( tree.insert( std::array<std::uint16_t, 1>{ 7 } ), 0U );
+    EXPECT_EQ( tree.insert_unique( std::array<std::uint8_t, 1>{ 9 } ), 1U );
+    EXPECT_TRUE( std::ranges::equal( tree, std::array<std::uint32_t, 2>{ 7, 9 } ) );
+}
+
 TEST( bp_tree, aggregate_keys )
 {
     bptree_set<extent, by_size_then_offset> tree;
@@ -3162,6 +3174,12 @@ TEST( bp_tree, aggregate_keys )
     tree.insert( tree.end(), extent{ .offset = 0, .size = 9 } );
     std::array const more{ extent{ .offset = 30, .size = 2 }, extent{ .offset = 20, .size = 4 } };
     EXPECT_EQ( tree.insert( more ), 2U );
+
+    // A one-key range takes the single-key insert: an equivalent key the tree
+    // holds is skipped, and the count says so.
+    EXPECT_EQ( tree.insert       ( std::array{ extent{ .offset = 30, .size = 2 } } ), 0U );
+    EXPECT_EQ( tree.insert_unique( std::array{ extent{ .offset = 40, .size = 1 } } ), 1U );
+    EXPECT_TRUE( tree.erase( extent{ .offset = 40, .size = 1 } ) );
 
     EXPECT_TRUE( tree.contains( extent{ .offset = 20, .size = 4 } ) );
     EXPECT_TRUE( std::ranges::equal( tree, std::array{
