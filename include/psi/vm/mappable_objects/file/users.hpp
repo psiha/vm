@@ -50,27 +50,41 @@ namespace psi::vm
 // The lock belongs to the open file (not to the process), so:
 // - the owner registers and checks through different opens of the file (a
 //   registration through the owner's own open would not conflict with the
-//   owner's check);
+//   owner's check). exclude_file_users() and readmit_file_users() take an
+//   open file that is not registered;
+// - an open file is registered or it is not: registering it again changes
+//   nothing, and one unregister_file_user() ends its registration;
 // - a registration travels with its open file: a file opened and registered by
 //   the owner and then handed to a reader (a descriptor passed over a UNIX
 //   socket, or inherited) is the reader's registration from then on, as soon
 //   as the owner closes its copy. That closes the window between a reader
-//   learning the file length and registering.
+//   learning the file length and registering;
+// - a child process that inherits a registered open file keeps the
+//   registration, and so the file long, for as long as it holds it. Files
+//   psi::vm opens are not inherited unless asked for
+//   (flags::access_privileges::child_process::inherits); open files that
+//   other code registers should be close-on-exec or non-inheritable too.
+//
+// The locks protect the file only from processes on the same machine: on
+// network and FUSE file systems locks can be local to one machine or missing.
 //
 // Per system:
 // - Linux: an open file description lock (F_OFD_SETLK). It lives as long as
 //   the open file description, and a mapping made through it keeps it alive:
 //   the registration lasts until the last such mapping goes, even after the
 //   descriptor is closed.
-// - macOS and the BSDs: flock(), which locks the whole file (the BSDs have no
-//   open file description locks). It ends when the last descriptor of the open
-//   file is closed, mappings do not keep it: keep the registered handle open
-//   for as long as the file is mapped. The owner must not flock() the file for
-//   anything else.
+// - macOS: an open file description lock too. It ends when the last
+//   descriptor of the open file is closed, mappings do not keep it: keep the
+//   registered handle open for as long as the file is mapped.
+// - Other BSDs: flock(), which locks the whole file (they have no open file
+//   description locks). It ends like the macOS lock. The owner must not
+//   flock() the file for anything else.
 // - Windows: LockFileEx() on the same byte. It ends when the handle is closed
-//   or the process ends. Windows already refuses to make a file shorter than a
-//   mapped view of it (ERROR_USER_MAPPED_FILE); the check spares the owner
-//   that failure.
+//   or the process ends, mappings do not keep it: keep the registered handle
+//   open for as long as the file is mapped. Windows itself refuses to make a
+//   file shorter while any process maps a view of it (ERROR_USER_MAPPED_FILE),
+//   and the file then keeps its length; the check spares the owner that
+//   failure.
 //
 // Readers call register_file_user() before they read the file length and map
 // the file. It waits while the owner holds the exclusive lock, that is, for
@@ -92,6 +106,8 @@ void readmit_file_users( file_handle::reference ) noexcept;
 
 //! Owner side: whether the file has users right now. Only a hint: a user may
 //! register right after it answers; use exclude_file_users() around a change.
+//! It only asks: it changes no registration. Given a registered open file, it
+//! may count that registration too.
 [[ nodiscard ]] bool file_has_users( file_handle::const_reference ) noexcept;
 
 //------------------------------------------------------------------------------
