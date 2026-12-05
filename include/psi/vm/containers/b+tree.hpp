@@ -107,17 +107,17 @@ public:
     // and the container type itself stay unaffected/shared.
     // The Search parameter: see lower_bound_from.
     template <comparator_erasure Erasure = Komparator<Comparator>::erasure, forward_search Search = forward_search::automatic, std::input_iterator InIter>
-    size_type insert( InIter const first, InIter const last ) { return impl_base::template insert<Erasure, Search>( this->bulk_insert_prepare( std::ranges::subrange( first, last ) ), unique ); }
+    size_type insert( InIter const first, InIter const last ) { return insert_keys<Erasure, Search>( std::ranges::subrange( first, last ), true ); }
     template <comparator_erasure Erasure = Komparator<Comparator>::erasure, forward_search Search = forward_search::automatic, std::convertible_to<Key> T>
-    size_type insert( std::initializer_list<T> const  keys ) { return impl_base::template insert<Erasure, Search>( this->bulk_insert_prepare( std::ranges::subrange( keys       ) ), unique ); }
+    size_type insert( std::initializer_list<T> const  keys ) { return insert_keys<Erasure, Search>( std::ranges::subrange( keys       ), true ); }
     template <comparator_erasure Erasure = Komparator<Comparator>::erasure, forward_search Search = forward_search::automatic>
-    size_type insert( std::ranges::range auto const & keys ) { return impl_base::template insert<Erasure, Search>( this->bulk_insert_prepare( std::ranges::subrange( keys       ) ), unique ); }
+    size_type insert( std::ranges::range auto const & keys ) { return insert_keys<Erasure, Search>( std::ranges::subrange( keys       ), true ); }
     // Keys the caller knows to be distinct, or checks for itself afterwards
     // (cf. insert_presorted_unique): a unique tree sorts them as insert() does
     // but does not search them for keys equivalent to one another: such keys
     // all land in it (one the tree already holds is skipped, as by insert()).
     template <comparator_erasure Erasure = Komparator<Comparator>::erasure, forward_search Search = forward_search::automatic>
-    size_type insert_unique( std::ranges::range auto const & keys ) { return impl_base::template insert<Erasure, Search>( this->bulk_insert_prepare( std::ranges::subrange( keys ) ), unique, false ); }
+    size_type insert_unique( std::ranges::range auto const & keys ) { return insert_keys<Erasure, Search>( std::ranges::subrange( keys ), false ); }
 
     template <forward_search Search = forward_search::automatic>
     size_type insert_presorted       ( std::span<Key const> const presorted_input ) { return impl_base::template insert_presorted       <Search>( presorted_input, unique ); }
@@ -253,6 +253,23 @@ public:
     size_type erase_sorted_exact  ( std::span<Key const> const keys_to_remove ) noexcept { return impl_base::template erase_sorted_exact<Search>( keys_to_remove, unique ); }
 
 private:
+    // The bulk insert takes nodes for its input, and a list of them to sort
+    // it, before it merges the input into the tree. A single key skips that
+    // and takes the single-key insert, which is cheaper.
+    template <comparator_erasure Erasure, forward_search Search, typename I, typename S, std::ranges::subrange_kind kind>
+    size_type insert_keys( std::ranges::subrange<I, S, kind> keys, bool const dedup_source )
+    {
+        if constexpr ( kind == std::ranges::subrange_kind::sized )
+        {
+            if ( keys.size() == 1 )
+            {
+                Key const & key( *keys.begin() );
+                return impl_base::insert_impl( pass_in_reg{ key }, unique ).second ? 1 : 0;
+            }
+        }
+        return impl_base::template insert<Erasure, Search>( this->bulk_insert_prepare( std::move( keys ) ), unique, dedup_source );
+    }
+
     [[ using gnu: pure, sysv_abi ]]
     auto equal_range_impl( Reg auto const key ) const noexcept
     {
