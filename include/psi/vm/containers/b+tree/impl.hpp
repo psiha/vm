@@ -286,7 +286,7 @@ protected: // pass-in-reg public function overloads/impls
             BOOST_ASSUME( unique );
             return { base::make_iter( *p_leaf, pos.pos ), false };
         }
-        auto const insert_pos_next{ base::insert( *p_leaf, pos.pos, Key{ v }, { /*insertion starts from leaves which do not have children*/ } ) };
+        auto const insert_pos_next{ base::insert( *p_leaf, pos.pos, static_cast<Key>( v ), { /*insertion starts from leaves which do not have children*/ } ) };
         ++this->hdr().size_;
         return { base::make_iter( insert_pos_next ), true };
     }
@@ -307,7 +307,7 @@ protected: // pass-in-reg public function overloads/impls
         if ( hint_slot_offset == 0 ) [[ unlikely ]] {
             base::update_separator( hint_leaf, v );
         }
-        auto const insert_pos_next{ base::insert( hint_leaf, hint_slot_offset, Key{ v }, {} ) };
+        auto const insert_pos_next{ base::insert( hint_leaf, hint_slot_offset, static_cast<Key>( v ), {} ) };
         ++this->hdr().size_;
         // the value landed at the hinted position, which now denotes the
         // inserted value rather than the one it was taken from - except for an
