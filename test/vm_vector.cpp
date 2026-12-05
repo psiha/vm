@@ -265,6 +265,55 @@ TEST( vm_vector, file_length_stays_page_aligned_across_growth_and_shrink )
 }
 
 
+#ifdef _WIN32
+// Windows does not let a file get shorter while any process maps a view of it,
+// and a view outlives the handles it was made through. A shrink then keeps the
+// file length, the storage stays usable, and a shrink after the view is gone
+// makes the file shorter.
+TEST( vm_vector, a_shrink_keeps_the_file_length_while_another_view_maps_the_file )
+{
+    auto const test_vec{ "test_other_view.vec" };
+    auto const file_length{ [ & ]{ return static_cast<std::size_t>( std::filesystem::file_size( test_vec ) ); } };
+    std::error_code ec;
+    std::filesystem::remove( test_vec, ec );
+    {
+        psi::vm::vm_vector<std::uint32_t, std::uint32_t> vec;
+        vec.map_file( test_vec, flags::named_object_construction_policy::create_new_or_truncate_existing );
+        for ( std::uint32_t i{ 0 }; i < 40'000; ++i )
+            vec.emplace_back( i );
+        auto const grown_length{ file_length() };
+
+        void const * other_view;
+        {
+            auto const file   { ::CreateFileA( test_vec, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr ) };
+            ASSERT_NE( file, INVALID_HANDLE_VALUE ) << ::GetLastError();
+            auto const section{ ::CreateFileMappingA( file, nullptr, PAGE_READONLY, 0, 0, nullptr ) };
+            ASSERT_NE( section, nullptr ) << ::GetLastError();
+            other_view = ::MapViewOfFile( section, FILE_MAP_READ, 0, 0, 0 );
+            ::CloseHandle( section );
+            ::CloseHandle( file    );
+        }
+        ASSERT_NE( other_view, nullptr );
+
+        vec.resize( 1'000 );
+        vec.shrink_to_fit();
+        EXPECT_EQ( file_length(), grown_length );
+        for ( std::uint32_t i{ 0 }; i < 1'000; ++i )
+            ASSERT_EQ( vec[ i ], i );
+        for ( std::uint32_t i{ 1'000 }; i < 2'000; ++i )
+            vec.emplace_back( i );
+
+        ::UnmapViewOfFile( other_view );
+        vec.shrink_to_fit();
+        EXPECT_LT( file_length(), grown_length );
+        for ( std::uint32_t i{ 0 }; i < 2'000; ++i )
+            ASSERT_EQ( vec[ i ], i );
+    }
+    std::filesystem::remove( test_vec, ec );
+}
+#endif
+
+
 // A container whose file was made sparse takes disk space only for what is
 // written: a large extension stays a hole, on Windows too, where a plain one
 // reserves the whole range. The contents read back unchanged across a reopen,
