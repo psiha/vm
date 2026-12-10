@@ -133,6 +133,54 @@ concept sort_key =
         )
     );
 
+/// The key of a number: the unsigned integer of its size that orders as the number does, so that numbers of every kind
+/// are sorted (sort_key) and compared as unsigned integers. An unsigned integer is its own key, a signed one is the key
+/// with its sign bit flipped, an IEEE float the key with all of its bits flipped when its sign bit is set and only its
+/// sign bit flipped when it is not: which orders the floats as std::strong_order does, -0.0 before +0.0 and NaNs at
+/// either end. A NaN has no place among the numbers, so data that may hold one is not ordered by its keys.
+template <typename T>
+    requires( ( std::integral<T> && !std::same_as<T, bool> ) || std::floating_point<T> )
+[[ nodiscard ]] constexpr key_sort_detail::key_uint_t<T> sortable_key( T const value ) noexcept
+{
+    using key_t = key_sort_detail::key_uint_t<T>;
+    constexpr auto sign{ static_cast<key_t>( key_t( 1 ) << ( std::numeric_limits<key_t>::digits - 1 ) ) };
+    if constexpr ( std::unsigned_integral<T> )
+    {
+        return value;
+    }
+    else if constexpr ( std::signed_integral<T> )
+    {
+        return static_cast<key_t>( std::bit_cast<key_t>( value ) ^ sign );
+    }
+    else
+    {
+        static_assert( std::numeric_limits<T>::is_iec559 );
+        auto const bits{ std::bit_cast<key_t>( value ) };
+        return static_cast<key_t>( ( bits & sign ) ? ~bits : ( bits | sign ) );
+    }
+}
+
+/// The number that a key (sortable_key) stands for.
+template <typename T>
+    requires( ( std::integral<T> && !std::same_as<T, bool> ) || std::floating_point<T> )
+[[ nodiscard ]] constexpr T value_of_sortable_key( key_sort_detail::key_uint_t<T> const key ) noexcept
+{
+    using key_t = key_sort_detail::key_uint_t<T>;
+    constexpr auto sign{ static_cast<key_t>( key_t( 1 ) << ( std::numeric_limits<key_t>::digits - 1 ) ) };
+    if constexpr ( std::unsigned_integral<T> )
+    {
+        return key;
+    }
+    else if constexpr ( std::signed_integral<T> )
+    {
+        return std::bit_cast<T>( static_cast<key_t>( key ^ sign ) );
+    }
+    else
+    {
+        return std::bit_cast<T>( static_cast<key_t>( ( key & sign ) ? ( key ^ sign ) : ~key ) );
+    }
+}
+
 /// The order to sort the keys in, passed as std::sort takes its comparator:
 /// std::less<> (or std::ranges::less) - ascending, the default - or
 /// std::greater<> (or std::ranges::greater) - descending, the exact reverse.

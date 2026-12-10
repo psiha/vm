@@ -1425,3 +1425,34 @@ TEST( apply_permutation, permutes_a_proxy_reference_range )
 //------------------------------------------------------------------------------
 } // namespace psi::vm
 //------------------------------------------------------------------------------
+
+TEST( SortKeys, ASortableKeyOrdersAsTheNumberDoesAndConvertsBack )
+{
+    constexpr std::array<std::int32_t, 7> integers{ std::numeric_limits<std::int32_t>::min(), -70000, -1, 0, 1, 70000, std::numeric_limits<std::int32_t>::max() };
+    for ( auto i{ 1U }; i < integers.size(); ++i )
+    {
+        EXPECT_LT( psi::vm::sortable_key( integers[ i - 1 ] ), psi::vm::sortable_key( integers[ i ] ) );
+    }
+    for ( auto const value : integers )
+    {
+        EXPECT_EQ( psi::vm::value_of_sortable_key<std::int32_t>( psi::vm::sortable_key( value ) ), value );
+    }
+    static_assert( psi::vm::sortable_key( std::int8_t{ -128 } ) == 0 );
+    static_assert( psi::vm::sortable_key( std::int8_t{ 127 } ) == 255 );
+    static_assert( psi::vm::sortable_key( std::uint16_t{ 7 } ) == 7 );
+
+    constexpr std::array<double, 9> reals{ -std::numeric_limits<double>::infinity(), -1e300, -2.5, -std::numeric_limits<double>::denorm_min(), -0.0, 0.0, 1.0e-310, 3.25, std::numeric_limits<double>::infinity() };
+    for ( auto i{ 1U }; i < reals.size(); ++i )
+    {
+        EXPECT_LT( psi::vm::sortable_key( reals[ i - 1 ] ), psi::vm::sortable_key( reals[ i ] ) ) << reals[ i - 1 ] << ' ' << reals[ i ];
+    }
+    for ( auto const value : reals )
+    {
+        EXPECT_EQ( std::bit_cast<std::uint64_t>( psi::vm::value_of_sortable_key<double>( psi::vm::sortable_key( value ) ) ), std::bit_cast<std::uint64_t>( value ) );
+    }
+    constexpr std::array<float, 5> singles{ -std::numeric_limits<float>::infinity(), -3.5f, 0.0f, 0.25f, std::numeric_limits<float>::max() };
+    for ( auto i{ 1U }; i < singles.size(); ++i )
+    {
+        EXPECT_LT( psi::vm::sortable_key( singles[ i - 1 ] ), psi::vm::sortable_key( singles[ i ] ) );
+    }
+}
