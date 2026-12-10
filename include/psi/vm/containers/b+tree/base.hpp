@@ -275,6 +275,44 @@ private:
 }; // class dirty_node_set
 
 ////////////////////////////////////////////////////////////////////////////////
+/// \class commit_executor
+///
+/// Optional help for a bptree_base::commit_to() whose pages may not be in
+/// memory (a tree larger than RAM, its pages swapped out or not yet read).
+///
+/// commit_to() copies the nodes a transaction wrote, in node order, and every
+/// one of them touches a source page and a target page.  When those pages are
+/// out of memory each touch is a blocking page fault, one at a time, so the
+/// commit runs at a storage queue depth of one.  The nodes to copy are known up
+/// front, so the copy can be cut into chunks that run on several threads, each
+/// with its own page fault in flight.
+///
+/// `run_chunks` is handed a number of chunks and a body, and must call the body
+/// once for every chunk index in [0, chunks), in any order and from any threads
+/// (the calling thread included), and return only after all of them returned.
+/// The chunks cover disjoint node ranges whose bounds are multiples of
+/// dirty_node_set::word_bits, so no word of the target's dirty set is shared
+/// between two chunks.  The body does not throw and takes no locks.
+///
+/// A plain function pointer with a context, so that commit_to() stays noexcept
+/// and allocation free.  A default constructed object, `chunk_count` < 2, or a
+/// commit of fewer than `min_dirty_nodes` dirty nodes (which is all in memory
+/// anyway) is the plain loop on the calling thread.  The result in the target
+/// is the same either way.
+////////////////////////////////////////////////////////////////////////////////
+
+struct commit_executor
+{
+    using chunk_fn = void ( * )( void * body_context, std::uint32_t chunk ) noexcept;
+    using run_fn   = void ( * )( void * context, std::uint32_t chunks, chunk_fn body, void * body_context ) noexcept;
+
+    void *        context        { nullptr };
+    run_fn        run_chunks     { nullptr };
+    std::uint32_t chunk_count    { 0       }; // the chunks asked of run_chunks (fewer for a small tree)
+    std::uint32_t min_dirty_nodes{ 4096    };
+}; // struct commit_executor
+
+////////////////////////////////////////////////////////////////////////////////
 // \class bptree_base
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -338,7 +376,11 @@ public:
     // Selective dirty-node copy: only nodes marked dirty (via mark_dirty() on
     // every mutation) are written into the target.  For memory-backed targets
     // the target's node pool is pre-grown first if the clone allocated new nodes.
-    void commit_to( bptree_base & target ) const noexcept;
+    //
+    // `executor` (optional, see commit_executor) runs the copy in chunks on
+    // several threads, to keep page requests in flight when the pages are not
+    // in memory; the result in the target is the same.
+    void commit_to( bptree_base & target, commit_executor const & executor = {} ) const noexcept;
 
     [[ gnu::pure ]] bool empty() const noexcept { return BOOST_UNLIKELY( size() == 0 ); }
 

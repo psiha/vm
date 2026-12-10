@@ -25,6 +25,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -38,6 +40,7 @@
 #include <print>
 #include <string>
 #include <ranges>
+#include <thread>
 #include <vector>
 //------------------------------------------------------------------------------
 namespace psi::vm
@@ -892,6 +895,108 @@ TEST( bptree_cow, commit_to_memory_backed )
     EXPECT_FALSE( has( src, 1 ) );
     EXPECT_TRUE ( has( src, N     ) );
     EXPECT_TRUE ( has( src, N + 1 ) );
+}
+
+// commit_to() with an executor (the copy cut into chunks and run on several
+// threads) leaves the target exactly as the plain commit does - the same
+// elements, the same answers for present, missing and duplicate keys - and uses
+// the executor as documented: every chunk once, the chunk bounds on whole
+// dirty-set words, nothing at all below the threshold.
+namespace
+{
+struct recording_executor
+{
+    std::atomic<std::uint32_t>                  run_calls{ 0 };
+    std::atomic<std::uint32_t>                  chunks_asked{ 0 };
+    std::array<std::atomic<std::uint8_t>, 4096> chunk_runs{};
+    std::uint32_t                               threads{ 3 };
+
+    static void run_chunks( void * const self, std::uint32_t const chunks, commit_executor::chunk_fn const body, void * const body_context ) noexcept
+    {
+        auto & r{ *static_cast<recording_executor *>( self ) };
+        ++r.run_calls;
+        r.chunks_asked = chunks;
+        std::atomic<std::uint32_t> next{ 0 };
+        auto const work{ [ & ] {
+            for ( auto chunk{ next++ }; chunk < chunks; chunk = next++ ) {
+                ++r.chunk_runs[ chunk ];
+                body( body_context, chunk );
+            }
+        } };
+        std::vector<std::jthread> pool;
+        for ( auto t{ 0U }; t < r.threads; ++t ) pool.emplace_back( work );
+        pool.clear(); // joins
+    }
+};
+} // anonymous namespace
+
+TEST( bptree_cow, commit_to_with_an_executor_matches_the_plain_commit )
+{
+    auto constexpr N{ 200'000 };
+    auto const make_source{ []( bptree_set<int> & src ) {
+        src.map_cow_memory();
+        std::vector<int> values( N );
+        std::iota( values.begin(), values.end(), 0 );
+        src.insert( values );
+    } };
+    // erases a third of the keys, inserts keys past the end (the pool grows),
+    // and repeats keys that are there already
+    auto const mutate{ []( bptree_set<int> & clone ) {
+        for ( int k{ 0 }; k < N; k += 3 ) (void)clone.erase( k );
+        for ( int k{ 0 }; k < 30'000; ++k ) clone.insert( N + 2 * k );
+        for ( int k{ 1 }; k < N; k += 1000 ) EXPECT_EQ( clone.insert( k ).second, k % 3 == 0 ) << "key " << k; // a repeat unless erased above
+        (void)clone.erase( -1 ); // a key that is not there
+    } };
+
+    bptree_set<int> plain_src;
+    make_source( plain_src );
+    {
+        bptree_set<int> clone{ plain_src };
+        mutate( clone );
+        clone.commit_to( plain_src );
+    }
+
+    struct arm { char const * name; std::uint32_t chunk_count; std::uint32_t min_dirty_nodes; bool chunked; };
+    for ( auto const & a : { arm{ "7 chunks", 7, 1, true }, arm{ "12 chunks", 12, 1, true }, arm{ "one chunk is the plain loop", 1, 1, false }, arm{ "below the threshold", 7, 1'000'000, false } } )
+    {
+        SCOPED_TRACE( a.name );
+        bptree_set<int> src;
+        make_source( src );
+        recording_executor recorder;
+        commit_executor executor;
+        executor.context         = &recorder;
+        executor.run_chunks      = &recording_executor::run_chunks;
+        executor.chunk_count     = a.chunk_count;
+        executor.min_dirty_nodes = a.min_dirty_nodes;
+        {
+            bptree_set<int> clone{ src };
+            mutate( clone );
+            clone.commit_to( src, executor );
+        }
+
+        EXPECT_EQ( src.size(), plain_src.size() );
+        EXPECT_TRUE( std::ranges::equal( src, plain_src ) );
+        for ( int k{ -5 }; k < N + 70'000; k += 7 )
+            ASSERT_EQ( has( src, k ), has( plain_src, k ) ) << "key " << k;
+
+        EXPECT_EQ( recorder.run_calls.load(), a.chunked ? 1U : 0U );
+        if ( a.chunked )
+        {
+            EXPECT_GT( recorder.chunks_asked.load(), 1U );
+            EXPECT_LE( recorder.chunks_asked.load(), a.chunk_count );
+            for ( auto chunk{ 0U }; chunk < recorder.chunks_asked.load(); ++chunk )
+                EXPECT_EQ( recorder.chunk_runs[ chunk ].load(), 1 ) << "chunk " << chunk << " must run exactly once";
+        }
+
+        // the target keeps working as a tree: another round of clone, edit, commit
+        {
+            bptree_set<int> clone{ src };
+            for ( int k{ 0 }; k < 5000; ++k ) clone.insert( -1 - k );
+            clone.commit_to( src, executor );
+        }
+        EXPECT_TRUE( has( src, -5000 ) );
+        EXPECT_EQ( src.size(), plain_src.size() + 5000 );
+    }
 }
 
 // erase_all() in a copy-on-write clone: the source keeps every element until
