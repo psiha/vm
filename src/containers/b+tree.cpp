@@ -980,7 +980,7 @@ bptree_base::bptree_base( bptree_base const & source )
 ////////////////////////////////////////////////////////////////////////////////
 
 PSI_COLD
-void bptree_base::commit_to( bptree_base & target ) const noexcept
+void bptree_base::commit_to( bptree_base & target, commit_executor const & requested ) const noexcept
 {
     if ( !nodes_.has_attached_storage() || !target.nodes_.has_attached_storage() )
         return;
@@ -1019,10 +1019,48 @@ void bptree_base::commit_to( bptree_base & target ) const noexcept
     // in every page of a copy-on-write clone to find the few that moved.
     auto const node_count{ static_cast<node_slot::value_type>( std::min( nodes_.size(), target.nodes_.size() ) ) };
 
-    for ( auto i{ dirty_.next_set( 0 ) }; i < node_count; i = dirty_.next_set( i + 1 ) )
+    // Copy the dirty nodes of [first, end).  The only thing it writes outside
+    // the target's nodes is the target's dirty bits of that very range, so
+    // disjoint ranges aligned to the dirty set's word size may run in parallel.
+    auto const copy_range = [ & ]( node_slot::value_type const first, node_slot::value_type const end ) noexcept
     {
-        std::memcpy( &tgt_nodes[ i ], &src_nodes[ i ], stride );
-        target.dirty_.unset( i ); // the target now holds what this node says
+        for ( auto i{ dirty_.next_set( first ) }; i < end; i = dirty_.next_set( i + 1 ) )
+        {
+            std::memcpy( &tgt_nodes[ i ], &src_nodes[ i ], stride );
+            target.dirty_.unset( i ); // the target now holds what this node says
+        }
+    };
+
+    // Without an executor, or below min_dirty_nodes (the pages are then almost
+    // certainly resident and the plain loop is the fastest) the plain loop;
+    // the dirty set is not even counted unless there is an executor to decide for.
+    auto constexpr word_bits{ dirty_node_set::word_bits };
+    bool const chunked
+    {
+        requested.run_chunks && ( requested.chunk_count > 1 ) && ( node_count > word_bits ) &&
+        ( !requested.min_dirty_nodes || ( dirty_.count() >= requested.min_dirty_nodes ) )
+    };
+    if ( chunked )
+    {
+        // whole words of the dirty sets per chunk
+        auto const per_chunk{ ( ( node_count / requested.chunk_count + ( node_count % requested.chunk_count != 0 ) ) + word_bits - 1 ) / word_bits * word_bits };
+        auto const chunks   { ( node_count + per_chunk - 1 ) / per_chunk };
+        struct chunk_context { decltype( copy_range ) const & copy; std::uint32_t per_chunk; node_slot::value_type node_count; };
+        chunk_context context{ copy_range, per_chunk, node_count };
+        requested.run_chunks(
+            requested.context, chunks,
+            []( void * const body_context, std::uint32_t const chunk ) noexcept
+            {
+                auto const & c{ *static_cast<chunk_context const *>( body_context ) };
+                auto const first{ chunk * c.per_chunk };
+                c.copy( first, std::min( first + c.per_chunk, c.node_count ) );
+            },
+            &context
+        );
+    }
+    else
+    {
+        copy_range( 0, node_count );
     }
 
     // Sync the target's cached header pointer (the header contents may have
