@@ -980,10 +980,10 @@ bptree_base::bptree_base( bptree_base const & source )
 ////////////////////////////////////////////////////////////////////////////////
 
 PSI_COLD
-void bptree_base::commit_to( bptree_base & target ) const noexcept
+bptree_base::commit_plan bptree_base::commit_begin( bptree_base & target ) const noexcept
 {
     if ( !nodes_.has_attached_storage() || !target.nodes_.has_attached_storage() )
-        return;
+        return { false, 0 };
 
     // Extend the target's node pool if the clone grew past it (new dirty nodes
     // at positions >= original tgt size need room).
@@ -997,9 +997,7 @@ void bptree_base::commit_to( bptree_base & target ) const noexcept
     auto const tgt_mapped{ target.nodes_.mapped_size() };
     auto const common{ std::min( src_mapped, tgt_mapped ) };
     if ( !common )
-        return;
-
-    auto const stride{ static_cast<std::size_t>( node_size ) };
+        return { false, 0 };
 
     // Always commit the entire mapped region's header area (before the node
     // array) -- it contains tree metadata (root_, first_leaf_, size_, etc.).
@@ -1017,14 +1015,38 @@ void bptree_base::commit_to( bptree_base & target ) const noexcept
     // itself is never walked - that is the whole point of keeping the bits
     // outside the nodes (dirty_node_set), because walking it here would fault
     // in every page of a copy-on-write clone to find the few that moved.
-    auto const node_count{ static_cast<node_slot::value_type>( std::min( nodes_.size(), target.nodes_.size() ) ) };
+    return { true, static_cast<node_slot::value_type>( std::min( nodes_.size(), target.nodes_.size() ) ) };
+}
 
-    for ( auto i{ dirty_.next_set( 0 ) }; i < node_count; i = dirty_.next_set( i + 1 ) )
+PSI_COLD
+std::uint32_t bptree_base::commit_dirty_count() const noexcept { return dirty_.count(); }
+
+PSI_COLD
+void bptree_base::commit_copy_range( bptree_base & target, node_slot::value_type const first, node_slot::value_type const end ) const noexcept
+{
+    auto const stride   { static_cast<std::size_t>( node_size ) };
+    auto const * const src_nodes{ nodes_.data() };
+    auto       * const tgt_nodes{ target.nodes_.data() };
+    for ( auto i{ dirty_.next_set( first ) }; i < end; i = dirty_.next_set( i + 1 ) )
     {
         std::memcpy( &tgt_nodes[ i ], &src_nodes[ i ], stride );
         target.dirty_.unset( i ); // the target now holds what this node says
     }
+}
 
+PSI_COLD
+void bptree_base::commit_to( bptree_base & target ) const noexcept
+{
+    auto const plan{ commit_begin( target ) };
+    if ( !plan.proceed )
+        return;
+    commit_copy_range( target, 0, plan.node_count );
+    commit_finish( target );
+}
+
+PSI_COLD
+void bptree_base::commit_finish( bptree_base & target ) const noexcept
+{
     // Sync the target's cached header pointer (the header contents may have
     // changed -- size_, root_, depth_, free list, etc.).
     target.update_cached_pointers();

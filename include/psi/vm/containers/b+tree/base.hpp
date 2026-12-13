@@ -275,6 +275,24 @@ private:
 }; // class dirty_node_set
 
 ////////////////////////////////////////////////////////////////////////////////
+/// \struct commit_options
+///
+/// How bptree_base::commit_to( target, scheduler, options ) cuts its copy up.
+///
+/// `chunk_count` is the most chunks asked of the scheduler (fewer for a small
+/// tree); below 2 the copy is the plain loop on the calling thread.
+/// `min_dirty_nodes`: a commit of fewer dirty nodes than this (the pages are
+/// then almost certainly resident) takes the plain loop as well, without
+/// asking the scheduler, and the dirty set is not even counted below it when 0.
+////////////////////////////////////////////////////////////////////////////////
+
+struct commit_options
+{
+    std::uint32_t chunk_count    { 0    };
+    std::uint32_t min_dirty_nodes{ 4096 };
+}; // struct commit_options
+
+////////////////////////////////////////////////////////////////////////////////
 // \class bptree_base
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -338,7 +356,47 @@ public:
     // Selective dirty-node copy: only nodes marked dirty (via mark_dirty() on
     // every mutation) are written into the target.  For memory-backed targets
     // the target's node pool is pre-grown first if the clone allocated new nodes.
+    //
+    // commit_to( target ) copies the dirty nodes in node order on the calling
+    // thread.  When the pages are not in memory (a tree larger than RAM) every
+    // touch is a blocking page fault taken one at a time, so the commit runs at
+    // a storage queue depth of one; the overload taking a scheduler cuts the
+    // copy into chunks that run on several threads, each with its own page fault
+    // in flight.  The result in the target is the same either way.
+    //
+    // `Scheduler` has the shape of the C++26 std::execution::bulk: `sch.bulk( n, f )`
+    // calls f( chunk ) once for every chunk in [0, n), in any order and from any
+    // threads (the calling one included), and returns only after all of them
+    // returned.  (A std::execution scheduler would be driven with
+    // sync_wait( bulk( schedule( sch ), n, f ) ) in its place.)  f is noexcept and
+    // takes no locks; the chunks are disjoint node ranges whose bounds are
+    // multiples of dirty_node_set::word_bits, so no word of the target's dirty set
+    // is shared between two chunks.  Both overloads are noexcept and allocate nothing.
     void commit_to( bptree_base & target ) const noexcept;
+
+    template <typename Scheduler>
+    void commit_to( bptree_base & target, Scheduler && scheduler, commit_options const options = {} ) const noexcept
+    {
+        auto const plan{ commit_begin( target ) };
+        if ( !plan.proceed )
+            return;
+        auto constexpr word_bits{ dirty_node_set::word_bits };
+        auto const node_count{ plan.node_count };
+        if ( ( options.chunk_count > 1 ) && ( node_count > word_bits ) && ( !options.min_dirty_nodes || ( commit_dirty_count() >= options.min_dirty_nodes ) ) )
+        {
+            // whole words of the dirty sets per chunk
+            auto const per_chunk{ ( ( node_count / options.chunk_count + ( node_count % options.chunk_count != 0 ) ) + word_bits - 1 ) / word_bits * word_bits };
+            auto const chunks   { ( node_count + per_chunk - 1 ) / per_chunk };
+            scheduler.bulk( chunks, [ & ]( std::uint32_t const chunk ) noexcept
+            {
+                auto const first{ chunk * per_chunk };
+                commit_copy_range( target, first, std::min( first + per_chunk, node_count ) );
+            } );
+        }
+        else
+            commit_copy_range( target, 0, node_count );
+        commit_finish( target );
+    }
 
     [[ gnu::pure ]] bool empty() const noexcept { return BOOST_UNLIKELY( size() == 0 ); }
 
@@ -713,6 +771,15 @@ protected:
     [[ gnu::pure ]] size_type size() const noexcept { return hdr().size_; }
 
     [[ gnu::pure ]] node_slot::value_type used_number_of_nodes() const noexcept;
+
+    // The parts of commit_to(): the header copy and pool growth, the copy of the
+    // dirty nodes of [first, end) (writes only those nodes of the target and its
+    // dirty bits of that range), and the release-set merge.
+    struct commit_plan { bool proceed; node_slot::value_type node_count; };
+    [[ nodiscard ]] commit_plan commit_begin( bptree_base & target ) const noexcept;
+    [[ nodiscard ]] std::uint32_t commit_dirty_count() const noexcept;
+    void commit_copy_range( bptree_base & target, node_slot::value_type first, node_slot::value_type end ) const noexcept;
+    void commit_finish( bptree_base & target ) const noexcept;
 
     PSI_COLD node_header & create_root();
 
