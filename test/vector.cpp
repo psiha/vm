@@ -2427,6 +2427,45 @@ TEST( vector_insert, flat_set_insert_of_trivially_moveable_not_assignable_from_a
     }
 }
 
+// A view-like element is passed by value (it fits in registers), but an
+// argument that is NOT itself in-register (a std::string) must be converted
+// directly into the element, never copied into a by-value parameter first:
+// that copy dies on return and would leave the stored view dangling.
+TEST( vector_push_back, view_element_from_string_refers_to_the_callers_buffer )
+{
+    std::string const   long_string( 200, 'x' ); // well past any small string buffer
+    std::string         mutable_string( 200, 'y' );
+    std::string const & const_ref{ long_string };
+    heap_vector<std::string_view, std::uint32_t> v;
+
+    v.push_back( const_ref );
+    v.push_back( mutable_string );
+
+    ASSERT_EQ( v.size(), 2U );
+    EXPECT_EQ( v[ 0 ], long_string );
+    EXPECT_EQ( v[ 0 ].data(), long_string.data() );
+    EXPECT_EQ( v[ 1 ], mutable_string );
+    EXPECT_EQ( v[ 1 ].data(), mutable_string.data() );
+}
+
+// In-register argument types and braced-init calls keep the by-value overload.
+TEST( vector_push_back, in_register_arguments_and_braced_init_still_work )
+{
+    heap_vector<long, std::uint32_t> v;
+    v.push_back( 1 ); // int into a vector of long
+    v.push_back( { 2 } );
+    ASSERT_EQ( v.size(), 2U );
+    EXPECT_EQ( v[ 0 ], 1 );
+    EXPECT_EQ( v[ 1 ], 2 );
+
+    heap_vector<std::string_view, std::uint32_t> views;
+    views.push_back( "literal" );
+    views.push_back( std::string_view{ "view" } );
+    ASSERT_EQ( views.size(), 2U );
+    EXPECT_EQ( views[ 0 ], "literal" );
+    EXPECT_EQ( views[ 1 ], "view" );
+}
+
 //------------------------------------------------------------------------------
 } // namespace psi::vm
 //------------------------------------------------------------------------------

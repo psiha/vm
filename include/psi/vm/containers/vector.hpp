@@ -1025,9 +1025,22 @@ public:
     //! can exclude it. Dependent, it is only instantiated once a call selects it.
     template <typename V = value_type>
     void push_back( V x ) noexcept( noexcept_storage() && noexcept_sizing() && std::is_nothrow_copy_constructible_v<value_type> )
-    requires( can_be_passed_in_reg<value_type> && std::convertible_to<V const &, value_type> )
+    requires( can_be_passed_in_reg<value_type> && can_be_passed_in_reg<V> && std::convertible_to<V const &, value_type> )
     {
         emplace_back( std::move( x ) );
+    }
+
+    //! The by-value overload above must not take an argument that is NOT itself
+    //! passed in registers: the by-value parameter would be a temporary copy of
+    //! it, and an element that merely refers to its source (a string_view
+    //! element pushed from a std::string) would be left pointing into that
+    //! dead copy. Such arguments bind by reference and convert straight into
+    //! the element, so the element refers to the caller's object.
+    template <typename V>
+    void push_back( V const & x ) noexcept( noexcept_storage() && noexcept_sizing() && std::is_nothrow_copy_constructible_v<value_type> )
+    requires( can_be_passed_in_reg<value_type> && !can_be_passed_in_reg<V> && std::convertible_to<V const &, value_type> )
+    {
+        emplace_back( x );
     }
 
     //! <b>Effects</b>: Constructs a new element in the end of the vector
