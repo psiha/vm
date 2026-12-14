@@ -901,7 +901,7 @@ TEST( bptree_cow, commit_to_memory_backed )
 // threads) leaves the target exactly as the plain commit does - the same
 // elements, the same answers for present, missing and duplicate keys - and uses
 // the scheduler as documented: every chunk once, the chunk bounds on whole
-// dirty-set words, nothing at all below the threshold.
+// dirty-set words, nothing at all for a commit of one chunk.
 namespace
 {
 struct recording_scheduler
@@ -956,14 +956,14 @@ TEST( bptree_cow, commit_to_with_a_scheduler_matches_the_plain_commit )
         clone.commit_to( plain_src );
     }
 
-    struct arm { char const * name; std::uint32_t chunk_count; std::uint32_t min_dirty_nodes; bool chunked; };
-    for ( auto const & a : { arm{ "7 chunks", 7, 1, true }, arm{ "12 chunks", 12, 1, true }, arm{ "one chunk is the plain loop", 1, 1, false }, arm{ "below the threshold", 7, 1'000'000, false } } )
+    struct arm { char const * name; std::uint32_t nodes_per_chunk; bool chunked; };
+    for ( auto const & a : { arm{ "chunks of 16 nodes", 16, true }, arm{ "chunks of 64 nodes", 64, true }, arm{ "one chunk is the plain loop", 1'000'000, false }, arm{ "0 is the plain loop", 0, false } } )
     {
         SCOPED_TRACE( a.name );
         bptree_set<int> src;
         make_source( src );
         recording_scheduler recorder;
-        commit_options const options{ a.chunk_count, a.min_dirty_nodes };
+        commit_options const options{ .nodes_per_chunk = a.nodes_per_chunk };
         {
             bptree_set<int> clone{ src };
             mutate( clone );
@@ -979,7 +979,6 @@ TEST( bptree_cow, commit_to_with_a_scheduler_matches_the_plain_commit )
         if ( a.chunked )
         {
             EXPECT_GT( recorder.chunks_asked.load(), 1U );
-            EXPECT_LE( recorder.chunks_asked.load(), a.chunk_count );
             for ( auto chunk{ 0U }; chunk < recorder.chunks_asked.load(); ++chunk )
                 EXPECT_EQ( recorder.chunk_runs[ chunk ].load(), 1 ) << "chunk " << chunk << " must run exactly once";
         }
