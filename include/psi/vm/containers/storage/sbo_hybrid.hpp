@@ -32,6 +32,7 @@
 #include <psi/vm/containers/is_trivially_moveable.hpp>
 #include <psi/vm/containers/trivially_destructible_after_move.hpp>
 #include <psi/vm/containers/noninitialized_array.hpp>
+#include <psi/vm/containers/storage/heap_block_ops.hpp>
 
 #include <psi/build/attributes.hpp>
 
@@ -39,6 +40,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -262,29 +264,54 @@ private:
     template <typename Self>
     [[ nodiscard ]] static constexpr size_type size_ceiling() noexcept { return std::remove_cvref_t<Self>::max_size(); }
 
+    // The allocator calls of a growth, in bytes (see detail::heap_block_ops):
+    // one copy of each per size counter and alignment instead of one per
+    // element type, which is what the allocator's inlined fast paths (malloc,
+    // realloc, free) made every element type's copy of grow_heap large by.
+    using byte_allocator = crt_allocator<std::byte, sz_t>;
+    using block_ops      = detail::heap_block_ops<byte_allocator, detail::block_alignment<alignment>, false>;
+
+    [[ nodiscard ]] static constexpr sz_t byte_count( size_type const element_count ) noexcept
+    {
+        // Within what the size counter holds: size_ceiling is bounded_by_block_bytes.
+        return static_cast<sz_t>( static_cast<std::size_t>( element_count ) * sizeof( T ) );
+    }
+
+    // A fresh block for new_capacity elements, for the caller to move the
+    // elements into. What is left of a growth to each element type is the unit
+    // conversion and those moves.
+    [[ nodiscard, gnu::always_inline ]]
+    static value_type * allocate_block( byte_allocator & shell, size_type const new_capacity )
+    {
+        return reinterpret_cast<value_type *>( block_ops::grow( shell, nullptr, 0, byte_count( new_capacity ) ).address );
+    }
+
     PSI_COLD [[ gnu::noinline, clang::preserve_most ]]
     void grow_heap( this auto & self, size_type const new_capacity )
     {
         auto constexpr ceiling{ size_ceiling<decltype( self )>() };
         BOOST_ASSUME( new_capacity > self.capacity() );
         BOOST_ASSUME( new_capacity <= ceiling );
+        byte_allocator shell;
         if ( self.is_heap() )
         {
+            auto const old_ptr{ self.heap_data_ref() };
+            auto const old_cap{ self.heap_cap_ref()  };
             if constexpr ( is_trivially_moveable<T> )
             {
-                self.heap_data_ref() = al::template grow_to<alignment>( self.heap_data_ref(), self.heap_cap_ref(), new_capacity );
+                self.heap_data_ref() = reinterpret_cast<value_type *>( block_ops::grow(
+                    shell, reinterpret_cast<std::byte *>( old_ptr ), byte_count( old_cap ), byte_count( new_capacity )
+                ).address );
             }
             else
             {
                 // realloc is unsafe for non-trivially-moveable T: allocate+move+destroy+free
-                auto * const old_ptr{ self.heap_data_ref() };
-                auto   const old_cap{ self.heap_cap_ref()  };
-                auto   const sz     { self.size()          };
-                auto * const p      { al::template allocate<alignment>( new_capacity ) };
+                auto const sz{ self.size() };
+                auto * const p{ allocate_block( shell, new_capacity ) };
                 std::uninitialized_move_n( old_ptr, sz, p );
                 if constexpr ( !trivially_destructible_after_move_assignment<T> )
                     std::destroy_n( old_ptr, sz );
-                al::template deallocate<alignment>( old_ptr, old_cap );
+                block_ops::release( shell, reinterpret_cast<std::byte *>( old_ptr ), byte_count( old_cap ) );
                 self.heap_data_ref() = p;
             }
             self.heap_cap_ref() = new_capacity;
@@ -292,7 +319,7 @@ private:
         else
         {
             auto const sz{ self.size() };
-            auto const p { al::template allocate<alignment>( new_capacity ) };
+            auto * const p{ allocate_block( shell, new_capacity ) };
             if constexpr ( is_trivially_moveable<T> )
                 std::memcpy( static_cast<void *>( p ), self.buffer_data(), sz * sizeof( T ) );
             else
