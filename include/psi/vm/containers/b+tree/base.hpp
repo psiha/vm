@@ -279,17 +279,18 @@ private:
 ///
 /// How bptree_base::commit_to( target, scheduler, options ) cuts its copy up.
 ///
-/// `chunk_count` is the most chunks asked of the scheduler (fewer for a small
-/// tree); below 2 the copy is the plain loop on the calling thread.
-/// `min_dirty_nodes`: a commit of fewer dirty nodes than this (the pages are
-/// then almost certainly resident) takes the plain loop as well, without
-/// asking the scheduler, and the dirty set is not even counted below it when 0.
+/// `nodes_per_chunk`: the copy is cut into chunks of about this many dirty
+/// nodes each (the chunks are equal node ranges, so a chunk holds this many on
+/// average). A commit of no more dirty nodes than this is one chunk, and one
+/// chunk is the plain loop on the calling thread: the scheduler is not asked.
+/// The default, 4096 nodes, is 16 MiB of copying with 4 KiB nodes: a few
+/// milliseconds when the pages are in memory, where handing work to other
+/// threads only costs. 0 makes every commit the plain loop.
 ////////////////////////////////////////////////////////////////////////////////
 
 struct commit_options
 {
-    std::uint32_t chunk_count    { 0    };
-    std::uint32_t min_dirty_nodes{ 4096 };
+    std::uint32_t nodes_per_chunk{ 4096 };
 }; // struct commit_options
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -382,12 +383,14 @@ public:
             return;
         auto constexpr word_bits{ dirty_node_set::word_bits };
         auto const node_count{ plan.node_count };
-        if ( ( options.chunk_count > 1 ) && ( node_count > word_bits ) && ( !options.min_dirty_nodes || ( commit_dirty_count() >= options.min_dirty_nodes ) ) )
+        // A tree of no more nodes than one chunk cannot hold more dirty ones:
+        // its dirty set is not counted.
+        auto const chunks_wanted{ ( options.nodes_per_chunk && ( node_count > options.nodes_per_chunk ) ) ? ( commit_dirty_count() + options.nodes_per_chunk - 1 ) / options.nodes_per_chunk : 1U };
+        // equal node ranges of whole words of the dirty sets
+        auto const per_chunk{ ( chunks_wanted > 1 ) ? ( ( node_count + chunks_wanted - 1 ) / chunks_wanted + word_bits - 1 ) / word_bits * word_bits : node_count };
+        if ( ( chunks_wanted > 1 ) && ( per_chunk < node_count ) )
         {
-            // whole words of the dirty sets per chunk
-            auto const per_chunk{ ( ( node_count / options.chunk_count + ( node_count % options.chunk_count != 0 ) ) + word_bits - 1 ) / word_bits * word_bits };
-            auto const chunks   { ( node_count + per_chunk - 1 ) / per_chunk };
-            scheduler.bulk( chunks, [ & ]( std::uint32_t const chunk ) noexcept
+            scheduler.bulk( ( node_count + per_chunk - 1 ) / per_chunk, [ & ]( std::uint32_t const chunk ) noexcept
             {
                 auto const first{ chunk * per_chunk };
                 commit_copy_range( target, first, std::min( first + per_chunk, node_count ) );
