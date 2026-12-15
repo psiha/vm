@@ -68,6 +68,17 @@ namespace
         friend constexpr auto operator<=>( strong_u16, strong_u16 ) noexcept = default;
     };
 
+    // The same around 32 bits, one that says its comparison is free of branches.
+    struct branchless_u32
+    {
+        std::uint32_t value;
+
+        static constexpr bool orders_as_unsigned{ true };
+        static constexpr bool is_branchless     { true };
+
+        friend constexpr auto operator<=>( branchless_u32, branchless_u32 ) noexcept = default;
+    };
+
     // Two 32-bit halves ordered by (high, low), laid out so that the 64-bit
     // little-endian reading of the pair is high << 32 | low. Its fields give
     // it the alignment of a 32-bit integer only, so it declares that of the
@@ -1006,6 +1017,54 @@ TEST( sort, agrees_with_std_stable_sort_whichever_partitioning_it_picks_or_is_to
     check_every_partitioning<branchless_key>( std::ranges::greater{}, as_branchless_key );
 }
 
+// A sort of keys that order as unsigned integers, by either order of the keys
+// themselves, is the sort of those integers and so goes to the one worker per
+// key width that sort_keys uses, whatever the key type or the spelling of the
+// comparator; anything else keeps the typed sort.
+TEST( sort, keys_that_order_as_unsigned_integers_take_the_worker_of_their_width )
+{
+    namespace d = key_sort_detail;
+    constexpr auto automatic{ sort_partitioning::automatic };
+    using u32_range = std::vector<std::uint32_t>::iterator;
+
+    static_assert( d::sorts_as_uints<automatic, u32_range, std::less<>             , std::uint32_t> );
+    static_assert( d::sorts_as_uints<automatic, u32_range, std::ranges::less       , std::uint32_t> );
+    static_assert( d::sorts_as_uints<automatic, u32_range, std::less<std::uint32_t>, std::uint32_t> );
+    static_assert( d::sorts_as_uints<automatic, u32_range, std::greater<>             , std::uint32_t> );
+    static_assert( d::sorts_as_uints<automatic, u32_range, std::ranges::greater       , std::uint32_t> );
+    static_assert( d::sorts_as_uints<automatic, u32_range, std::greater<std::uint32_t>, std::uint32_t> );
+    static_assert( d::sorts_as_uints<sort_partitioning::branchless, u32_range, std::less<>, std::uint32_t> );
+    static_assert( d::sorts_as_uints<automatic, std::uint16_t *, std::ranges::less, std::uint16_t> );
+    static_assert( d::sorts_as_uints<automatic, branchless_u32 *, std::ranges::less, branchless_u32> );
+    static_assert( d::sorts_as_uints<automatic, branchless_u32 *, std::greater<branchless_u32>, branchless_u32> );
+    static_assert( d::sorts_as_uints<sort_partitioning::branchless, strong_u16 *, std::ranges::less, strong_u16> );
+    static_assert( d::sorts_as_uints<sort_partitioning::branchless, strong_u32 *, std::less<strong_u32>, strong_u32> );
+
+    // not: the branching partition asked for, ...
+    static_assert( !d::sorts_as_uints<sort_partitioning::branching, u32_range, std::less<>, std::uint32_t> );
+    static_assert( !d::sorts_as_uints<sort_partitioning::branching, branchless_u32 *, std::less<>, branchless_u32> );
+    // ... a class key that does not state is_branchless (it keeps the branching partition by default), ...
+    static_assert( !d::sorts_as_uints<automatic, strong_u16 *, std::ranges::less, strong_u16> );
+    static_assert( !d::sorts_as_uints<automatic, strong_u32 *, std::less<strong_u32>, strong_u32> );
+    // ... a key that does not order as its bits read unsigned, ...
+    static_assert( !d::sorts_as_uints<automatic, std::int32_t *, std::less<>, std::int32_t> );
+    static_assert( !d::sorts_as_uints<automatic, int const * *, std::less<>, int const *> );
+    static_assert( !d::sorts_as_uints<automatic, direct_key *, std::less<>, direct_key> );
+    // ... another comparator, ...
+    static_assert( !d::sorts_as_uints<automatic, u32_range, decltype( []( std::uint32_t const l, std::uint32_t const r ) { return l < r; } ), std::uint32_t> );
+    static_assert( !d::sorts_as_uints<automatic, u32_range, std::less<std::uint16_t>, std::uint32_t> );
+    // ... or a range that is not contiguous.
+    static_assert( !d::sorts_as_uints<automatic, std::deque<std::uint32_t>::iterator, std::less<>, std::uint32_t> );
+
+    check_every_partitioning<branchless_u32>( std::ranges::less{}, []( std::uint32_t const v ) noexcept { return branchless_u32{ v }; } );
+    check_every_partitioning<branchless_u32>( std::greater<branchless_u32>{}, []( std::uint32_t const v ) noexcept { return branchless_u32{ v }; } );
+    check_every_partitioning<strong_u16>( std::less<strong_u16>{}, []( std::uint32_t const v ) noexcept { return strong_u16{ static_cast<std::uint16_t>( v ) }; } );
+    check_every_partitioning<strong_u16>( std::ranges::greater{}, []( std::uint32_t const v ) noexcept { return strong_u16{ static_cast<std::uint16_t>( v ) }; } );
+    check_every_partitioning<std::uint16_t>( std::ranges::less   {}, []( std::uint32_t const v ) noexcept { return static_cast<std::uint16_t>( v ); } );
+    check_every_partitioning<std::uint64_t>( std::greater<>{}, []( std::uint32_t const v ) noexcept { return std::uint64_t{ v } << 32 | ~v; } );
+    check_every_partitioning<std::uint8_t >( std::less<std::uint8_t>{}, []( std::uint32_t const v ) noexcept { return static_cast<std::uint8_t>( v ); } );
+}
+
 // The containers' sorts go through Komparator::sort with the partitioning the
 // comparator states, or sort()'s own choice where it states none.
 template <typename Comparator, typename Key, typename MakeKey>
@@ -1117,6 +1176,32 @@ TEST( sort_unique, a_descending_order_agrees_with_std_sort_and_unique )
         expected.erase( std::unique( expected.begin(), expected.end() ), expected.end() );
         sort_unique( actual, std::ranges::greater{} );
         EXPECT_EQ( actual, expected ) << "n " << n;
+    }
+}
+
+TEST( sort_unique, keys_that_order_as_unsigned_integers_agree_with_std_sort_and_unique_in_both_orders )
+{
+    for ( auto const n : sizes )
+    {
+        auto const as_key{ []( std::uint32_t const v ) noexcept { return branchless_u32{ v }; } };
+        {
+            auto actual  { make_sort_input<branchless_u32>( n, as_key ) };
+            auto expected{ actual };
+            std::sort( expected.begin(), expected.end() );
+            expected.erase( std::unique( expected.begin(), expected.end() ), expected.end() );
+            sort_unique( actual, std::less<branchless_u32>{} );
+            EXPECT_TRUE( same_bytes( actual, expected ) ) << "n " << n;
+        }
+        {
+            auto actual  { make_sort_input<branchless_u32>( n, as_key ) };
+            auto expected{ actual };
+            std::sort( expected.begin(), expected.end(), std::greater<>{} );
+            expected.erase( std::unique( expected.begin(), expected.end() ), expected.end() );
+            auto const kept{ sort_unique( actual.begin(), actual.end(), std::ranges::greater{} ) };
+            EXPECT_EQ( kept - actual.begin(), static_cast<std::ptrdiff_t>( expected.size() ) ) << "n " << n;
+            actual.erase( kept, actual.end() );
+            EXPECT_TRUE( same_bytes( actual, expected ) ) << "n " << n;
+        }
     }
 }
 
