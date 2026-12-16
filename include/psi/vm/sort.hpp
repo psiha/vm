@@ -33,21 +33,18 @@
 #include "containers/abi.hpp" // can_be_passed_in_reg, make_trivially_copyable_predicate, optimal_const_ref
 #include "containers/comparator_traits.hpp" // is_direct_comparator
 #include "erased_ref_predicate.hpp"
+#include "sort_key_workers.hpp" // PSI_VM_PDQSORT, sort_key, key_order, sort_as_uints
 
 #include <psi/build/no_unique_address.hpp>
-
-#include <boost/sort/pdqsort/pdqsort.hpp>
 
 #include <algorithm>
 #include <functional>
 #include <iterator>
 #include <memory>
 #include <ranges>
+#include <span>
 #include <type_traits>
 #include <utility>
-//------------------------------------------------------------------------------
-#define PSI_VM_PDQSORT(            first, last, comp ) boost::sort::pdqsort           ( first, last, comp )
-#define PSI_VM_PDQSORT_BRANCHLESS( first, last, comp ) boost::sort::pdqsort_branchless( first, last, comp )
 //------------------------------------------------------------------------------
 namespace psi::vm
 {
@@ -259,6 +256,32 @@ namespace key_sort_detail
     template <typename Comparator, typename Key>
     bool constexpr branchless_by_default{ is_direct_comparator<Comparator, Key> && ( detail::is_scalar_key<Key> || detail::key_states_branchless<Key> ) };
 
+    // Whether the comparator is exactly the ascending or the descending
+    // order of the keys themselves: std::less or std::greater, spelled with or
+    // without the key type, or their std::ranges forms.
+    template <typename Comparator, typename Key>
+    bool constexpr is_ascending{ std::same_as<Comparator, std::less<>> || std::same_as<Comparator, std::ranges::less> || std::same_as<Comparator, std::less<Key>> };
+    template <typename Comparator, typename Key>
+    bool constexpr is_descending_order{ std::same_as<Comparator, std::greater<>> || std::same_as<Comparator, std::ranges::greater> || std::same_as<Comparator, std::greater<Key>> };
+
+    // Whether a sort of a contiguous range of keys is the sort of the unsigned
+    // integers of the keys' size (see sort_key), in one of the two orders of
+    // those integers, with the branchless partition (the one the worker has):
+    // then it is handed to the one worker per key width
+    // (sort_key_workers.hpp) instead of stamping a pdqsort for each key type.
+    // A class key that does not state is_branchless keeps the branching
+    // partition (see branchless_by_default) and with it its own instantiation.
+    template <sort_partitioning Partitioning, typename It, typename Comparator, typename Key>
+    bool constexpr sorts_as_uints
+    {
+        std::contiguous_iterator<It> && sort_key<Key>
+     && ( is_ascending<Comparator, Key> || is_descending_order<Comparator, Key> )
+     && ( Partitioning == sort_partitioning::branchless || ( Partitioning == sort_partitioning::automatic && branchless_by_default<Comparator, Key> ) )
+    };
+
+    template <typename Comparator, typename Key>
+    using order_of = std::conditional_t<is_descending_order<Comparator, Key>, std::greater<>, std::less<>>;
+
     // Boost.Sort's pdqsort partitions branchlessly by itself for std::less and
     // std::greater over an arithmetic key; a predicate of any other type keeps
     // it on the branching partition.
@@ -281,6 +304,15 @@ namespace key_sort_detail
 /// is applied before the comparator. The identity projection is not wrapped,
 /// so a scalar key compared by std::ranges::less still partitions branchlessly.
 /// A projection that throws terminates, as a throwing comparator does.
+/// A contiguous range of keys that sort as unsigned integers (sort_key), sorted
+/// ascending or descending by the keys themselves (std::less or std::greater,
+/// spelled with or without the key type, or their std::ranges forms), is
+/// sorted by the one worker per key width that sort_keys uses, whatever the key
+/// type, when it is partitioned branchlessly (a scalar key by default, a class
+/// key that states is_branchless, or any when sort_partitioning::branchless is
+/// asked for); a class key that does not state it keeps the branching partition
+/// and its own sort. Descending, the worker sorts the complemented keys, which
+/// costs two passes over them: measurable only on short ranges.
 template <comparator_erasure Erasure = comparator_erasure::never, sort_partitioning Partitioning = sort_partitioning::automatic, std::random_access_iterator It, typename Comparator = std::ranges::less, typename Projection = std::identity>
 constexpr void sort( It const first, It const last, Comparator const & __restrict comp = {}, [[ maybe_unused ]] Projection const & proj = {} ) noexcept
 {
@@ -318,6 +350,14 @@ constexpr void sort( It const first, It const last, Comparator const & __restric
                     detail::erased_ptr_sort<branchless>( std::to_address( first ), std::to_address( last ), erased_ref_predicate<key_t>::bind( comp ) );
                 else
                     detail::erased_iter_sort<branchless>( first, last, erased_ref_predicate<key_t>::bind( comp ) );
+                return;
+            }
+        }
+        if constexpr ( key_sort_detail::sorts_as_uints<Partitioning, It, Comparator, key_t> )
+        {
+            if !consteval
+            {
+                key_sort_detail::sort_as_uints<key_sort_algo::pdq, key_sort_detail::order_of<Comparator, key_t>>( std::span<key_t>{ std::to_address( first ), std::to_address( last ) }, false );
                 return;
             }
         }
@@ -372,11 +412,19 @@ template <comparator_erasure Erasure = comparator_erasure::never, sort_partition
     }
     else
     {
+        using value_t = std::iter_value_t<It>;
+        if constexpr ( key_sort_detail::sorts_as_uints<Partitioning, It, Comparator, value_t> && !detail::erases<Erasure, Comparator, value_t> )
+        {
+            if !consteval
+            {
+                auto const kept_count{ key_sort_detail::sort_as_uints<key_sort_algo::pdq, key_sort_detail::order_of<Comparator, value_t>>( std::span<value_t>{ std::to_address( first ), std::to_address( last ) }, true ) };
+                return first + static_cast<std::iter_difference_t<It>>( kept_count );
+            }
+        }
         vm::sort<Erasure, Partitioning>( first, last, comp );
         if ( first == last )
             return last;
         auto kept{ first };
-        using value_t = std::iter_value_t<It>;
         if constexpr ( std::is_trivially_copyable_v<value_t> && sizeof( value_t ) <= 2 * sizeof( void * ) )
         {
             // The last kept element held as a value: comparing against *kept
