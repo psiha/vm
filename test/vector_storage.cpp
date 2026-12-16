@@ -1374,6 +1374,119 @@ TEST( vector_storage, boost_containers_over_dlmalloc_allocator )
 #endif
 
 
+////////////////////////////////////////////////////////////////////////////////
+// Growth of the heap storage by element kind: bit by bit movable, movable only
+// through the move constructor, over-aligned, and a move that throws.
+////////////////////////////////////////////////////////////////////////////////
+
+namespace
+{
+    // An element that cannot be moved bit by bit, counts the live ones and can
+    // be told to throw from its move constructor (which leaves its source
+    // as it was, so what a throw leaves behind can be compared).
+    template <std::size_t alignment>
+    struct alignas( alignment ) counted
+    {
+        static inline int live{};
+        static inline int moves_until_throw{ -1 }; // negative: never
+
+        std::uint64_t value;
+
+        explicit counted( std::uint64_t const v ) noexcept : value{ v } { ++live; }
+        counted( counted const & other ) noexcept : value{ other.value } { ++live; }
+        counted( counted && other ) noexcept( false ) : value{ other.value }
+        {
+            if ( moves_until_throw >= 0 && moves_until_throw-- == 0 )
+                throw std::runtime_error{ "move" };
+            ++live;
+        }
+        ~counted() { --live; }
+        counted & operator=( counted && ) = delete;
+        counted & operator=( counted const & ) = delete;
+    };
+
+    template <std::size_t alignment>
+    struct alignas( alignment ) plain { std::uint64_t value; };
+
+    template <typename T>
+    bool aligned( T const * const p ) noexcept { return reinterpret_cast<std::uintptr_t>( p ) % alignof( T ) == 0; }
+
+    template <typename Element, typename Make>
+    void exercise_growth( Make const make )
+    {
+        heap_vector<Element, std::uint32_t> v;
+        for ( std::uint64_t i{}; i < 600; ++i )
+        {
+            v.emplace_back( make( i ) );
+            ASSERT_GE( v.capacity(), v.size() );
+            ASSERT_TRUE( aligned( v.data() ) );
+        }
+        v.reserve( 5000 );
+        EXPECT_GE( v.capacity(), 5000u );
+        EXPECT_EQ( v.size(), 600u );
+        EXPECT_TRUE( aligned( v.data() ) );
+        for ( std::uint64_t i{}; i < 600; ++i )
+            ASSERT_EQ( v[ i ].value, i );
+        v.shrink_to_fit();
+        EXPECT_GE( v.capacity(), v.size() );
+        for ( std::uint64_t i{}; i < 600; ++i )
+            ASSERT_EQ( v[ i ].value, i );
+    }
+} // anonymous namespace
+
+TEST( vector_storage, heap_storage_growth_by_element_kind )
+{
+    static_assert(  is_trivially_moveable<plain  <  8>> );
+    static_assert(  is_trivially_moveable<plain  < 64>> );
+    static_assert( !is_trivially_moveable<counted<  8>> );
+    static_assert( !is_trivially_moveable<counted<128>> );
+
+    exercise_growth<plain<8>>( []( std::uint64_t const i ) { return plain<8>{ i }; } );
+    exercise_growth<plain<64>>( []( std::uint64_t const i ) { return plain<64>{ i }; } );
+    exercise_growth<plain<128>>( []( std::uint64_t const i ) { return plain<128>{ i }; } );
+
+    exercise_growth<counted<8>>( []( std::uint64_t const i ) { return counted<8>{ i }; } );
+    EXPECT_EQ( counted<8>::live, 0 );
+    exercise_growth<counted<64>>( []( std::uint64_t const i ) { return counted<64>{ i }; } );
+    EXPECT_EQ( counted<64>::live, 0 );
+    exercise_growth<counted<128>>( []( std::uint64_t const i ) { return counted<128>{ i }; } );
+    EXPECT_EQ( counted<128>::live, 0 );
+}
+
+TEST( vector_storage, heap_storage_growth_with_a_throwing_move_leaves_the_vector_unchanged )
+{
+    using element = counted<8>;
+    element::live = 0;
+    {
+        heap_vector<element> v;
+        for ( std::uint64_t i{}; i < 10; ++i )
+            v.emplace_back( i );
+        auto const data    { v.data    () };
+        auto const capacity{ v.capacity() };
+
+        // Far beyond what the block can be expanded to in place, so the
+        // elements are moved into a new block - and the sixth move throws.
+        element::moves_until_throw = 5;
+        EXPECT_THROW( v.reserve( 1u << 20 ), std::runtime_error );
+        element::moves_until_throw = -1;
+
+        EXPECT_EQ( v.size    (), 10u      );
+        EXPECT_EQ( v.capacity(), capacity );
+        EXPECT_EQ( v.data    (), data     );
+        EXPECT_EQ( element::live, 10 ); // the elements built in the new block were destroyed
+        for ( std::uint64_t i{}; i < 10; ++i )
+            EXPECT_EQ( v[ i ].value, i );
+
+        v.reserve( 1u << 20 ); // and the same growth works once the move does
+        EXPECT_GE( v.capacity(), 1u << 20 );
+        EXPECT_EQ( element::live, 10 );
+        for ( std::uint64_t i{}; i < 10; ++i )
+            EXPECT_EQ( v[ i ].value, i );
+    }
+    EXPECT_EQ( element::live, 0 );
+}
+
+
 //------------------------------------------------------------------------------
 } // namespace psi::vm
 //------------------------------------------------------------------------------
