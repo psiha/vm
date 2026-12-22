@@ -940,6 +940,116 @@ TEST( vm_vector, shrink_unmaps_every_page_past_the_new_end )
 }
 #endif
 
+TEST( vm_vector, open_or_create_creates_a_missing_file_and_keeps_an_existing_one )
+{
+    auto const test_vec{ "open_or_create.vec" };
+    std::filesystem::remove( test_vec );
+    {
+        psi::vm::vm_vector<std::uint32_t> vec;
+        ASSERT_TRUE( vec.map_file( test_vec, flags::named_object_construction_policy::open_or_create )() );
+        EXPECT_TRUE( vec.empty() );
+        vec.append_range({ 1U, 2U, 3U });
+    }
+    {
+        psi::vm::vm_vector<std::uint32_t> vec;
+        ASSERT_TRUE( vec.map_file( test_vec, flags::named_object_construction_policy::open_or_create )() );
+        ASSERT_EQ( vec.size(), 3 );
+        EXPECT_EQ( vec[ 2 ], 3U );
+    }
+}
+
+namespace
+{
+    // 20 bytes: the padding up to the 32 byte data alignment then shows in the
+    // stored header size.
+    struct base_header  { std::uint32_t values[ 5 ]; };
+    struct extra_header { std::uint64_t values[ 4 ]; };
+    // Stricter than the base header: everything after the sizes moves further on.
+    struct alignas( 32 ) aligned_header { std::uint64_t values[ 4 ]; };
+    // Stricter and no longer: it starts further on, with less padding after it.
+    struct alignas( 32 ) derived_header : base_header {};
+
+    // The fields at the start of a file, as sizes_hdr lays them out.
+    struct stored_layout
+    {
+        std::uint32_t data_offset;
+        std::uint32_t hdr_size   : 24;
+        std::uint32_t hdr_offset :  8;
+    };
+
+    bool opens( char const * const file, bool const extendable )
+    {
+        psi::vm::vm_vector<std::uint32_t> vec;
+        auto const result{ vec.map_file( file, flags::named_object_construction_policy::open_existing, header_info{ std::in_place_type<base_header>, extendable } )() };
+        return static_cast<bool>( result );
+    }
+} // anonymous namespace
+
+TEST( vm_vector, a_file_with_a_larger_header_opens_only_as_extendable )
+{
+    auto const test_vec{ "larger_header.vec" };
+    for
+    (
+        auto const written :
+        {
+            header_info{ std::in_place_type<extra_header  > }.add_header<base_header>(),
+            header_info{ std::in_place_type<aligned_header> }.add_header<base_header>(),
+            header_info{ std::in_place_type<derived_header> }
+        }
+    )
+    {
+        std::filesystem::remove( test_vec );
+        {
+            psi::vm::vm_vector<std::uint32_t> vec;
+            ASSERT_TRUE( vec.map_file( test_vec, flags::named_object_construction_policy::create_new, written )() );
+            vec.append_range({ 1U, 2U, 3U });
+        }
+        EXPECT_FALSE( opens( test_vec, false ) );
+        EXPECT_TRUE ( opens( test_vec, true  ) );
+    }
+}
+
+TEST( vm_vector, a_header_that_does_not_fit_the_expected_layout_is_refused )
+{
+    header_info const own   { std::in_place_type<base_header> };
+    header_info const longer{ header_info{ std::in_place_type<extra_header> }.add_header<base_header>() };
+    struct damage { char const * what; header_info written; int data_offset, hdr_size, hdr_offset; };
+    for
+    (
+        auto const & change : std::initializer_list<damage>
+        {
+            // shorter than the client's own bytes
+            { "smaller header"          , own   ,  0, -32, +32 },
+            { "smaller header offset"   , own   ,  0,  +8,  -8 },
+            { "fields that disagree"    , own   ,  0,  +8,   0 },
+            { "misaligned data offset"  , own   , +1,  +1,   0 },
+            // still long enough for an extendable open
+            { "misaligned header offset", longer,  0,  -1,  +1 },
+        }
+    )
+    {
+        auto const test_vec{ "damaged_header.vec" };
+        std::filesystem::remove( test_vec );
+        {
+            psi::vm::vm_vector<std::uint32_t> vec;
+            ASSERT_TRUE( vec.map_file( test_vec, flags::named_object_construction_policy::create_new, change.written )() );
+            vec.grow_to( 64, value_init );
+        }
+        {
+            std::fstream file{ test_vec, std::ios::binary | std::ios::in | std::ios::out };
+            stored_layout layout;
+            file.read( reinterpret_cast<char *>( &layout ), sizeof( layout ) );
+            layout.data_offset = static_cast<std::uint32_t>( static_cast<int>( layout.data_offset ) + change.data_offset );
+            layout.hdr_size    = static_cast<std::uint32_t>( static_cast<int>( layout.hdr_size    ) + change.hdr_size    ) & 0xFF'FFFF;
+            layout.hdr_offset  = static_cast<std::uint32_t>( static_cast<int>( layout.hdr_offset  ) + change.hdr_offset  ) & 0xFF;
+            file.seekp( 0 );
+            file.write( reinterpret_cast<char const *>( &layout ), sizeof( layout ) );
+        }
+        EXPECT_FALSE( opens( test_vec, false ) ) << change.what;
+        EXPECT_FALSE( opens( test_vec, true  ) ) << change.what;
+    }
+}
+
 //------------------------------------------------------------------------------
 } // namespace psi::vm
 //------------------------------------------------------------------------------
