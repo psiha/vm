@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -937,6 +938,104 @@ TEST( vm_vector, shrink_unmaps_every_page_past_the_new_end )
             EXPECT_FALSE( is_mapped( base + page ) ) << "view of " << before << " shrunk to " << after << ": page " << page / page_size;
         EXPECT_TRUE( is_mapped( base + align_down( after - 1, std::size_t{ page_size } ) ) );
     }
+}
+#endif
+
+namespace
+{
+    // Fill with ones, shrink, grow again with value_init: the elements that
+    // come back have to be zero.
+    template <typename Vector>
+    void expect_zeros_after_regrowth( Vector & vec, std::size_t const large, std::size_t const small, bool const release_memory )
+    {
+        vec.grow_to( large, value_init );
+        std::ranges::fill( vec, std::uint8_t{ 0xFF } );
+        vec.shrink_to( small );
+        if ( release_memory )
+            vec.shrink_to_fit();
+        vec.grow_to( large, value_init );
+        EXPECT_EQ( std::ranges::count( vec, std::uint8_t{ 0xFF } ), static_cast<std::ptrdiff_t>( small ) )
+            << large << " -> " << small << ( release_memory ? " (memory released)" : "" );
+    }
+} // anonymous namespace
+
+TEST( vm_vector, value_init_growth_after_a_shrink_gives_zeros )
+{
+    for ( auto const release_memory : { false, true } )
+    {
+        { // within one page: only the size changes
+            psi::vm::vm_vector<std::uint8_t> vec;
+            vec.map_memory();
+            expect_zeros_after_regrowth( vec, 100, 10, release_memory );
+        }
+        { // across pages: the last kept page keeps its tail
+            psi::vm::vm_vector<std::uint8_t> vec;
+            vec.map_memory();
+            expect_zeros_after_regrowth( vec, 5 * page_size + 100, page_size + 10, release_memory );
+        }
+        {
+            auto const test_vec{ "regrow.vec" };
+            std::filesystem::remove( test_vec );
+            psi::vm::vm_vector<std::uint8_t> vec;
+            vec.map_file( test_vec, flags::named_object_construction_policy::create_new );
+            expect_zeros_after_regrowth( vec, 100, 10, release_memory );
+            vec.clear();
+            expect_zeros_after_regrowth( vec, 5 * page_size + 100, page_size + 10, release_memory );
+        }
+    }
+}
+
+// A clone's view can end in the middle of a page. The rest of that page still
+// holds old bytes, and the shorter source object does not cover it.
+TEST( vm_vector, value_init_growth_of_a_clone_after_a_shrink_gives_zeros )
+{
+    for ( auto const release_memory : { false, true } )
+    {
+        psi::vm::vm_vector<std::uint8_t> source;
+        source.map_cow_memory();
+        source.grow_to( 100, value_init );
+        auto clone{ source };
+        expect_zeros_after_regrowth( clone, 5 * page_size + 100, page_size + 10, release_memory );
+    }
+}
+
+#if defined( __linux__ ) && defined( NDEBUG ) // the debug check of the zeros reads every new page
+// The source's object getting longer does not make a clone write what it grows
+// into.
+TEST( vm_vector, value_init_growth_of_a_clone_leaves_fresh_memory_untouched )
+{
+    psi::vm::vm_vector<std::uint8_t> source;
+    source.map_cow_memory();
+    source.grow_to( 100, value_init );
+    auto clone{ source };
+    source.grow_to( 64 * page_size, value_init );
+    clone .grow_to( 32 * page_size, value_init );
+
+    auto * const page{ align_down( clone.data() + 16 * page_size, std::size_t{ page_size } ) };
+    unsigned char residency{ 1 };
+    ASSERT_EQ( ::mincore( page, page_size, &residency ), 0 );
+    EXPECT_EQ( residency & 1, 0 );
+    EXPECT_EQ( clone[ 16 * page_size ], 0 );
+}
+#endif
+
+#ifndef _WIN32
+// A file can be longer than the view of it (a shrink that could not shorten it
+// leaves it so): the bytes the view grows into are then old ones.
+TEST( vm_vector, value_init_growth_into_a_longer_file_gives_zeros )
+{
+    auto const test_vec{ "regrow_longer_file.vec" };
+    std::filesystem::remove( test_vec );
+    psi::vm::vm_vector<std::uint8_t> vec;
+    vec.map_file( test_vec, flags::named_object_construction_policy::create_new );
+    vec.grow_to( 10, value_init );
+    {
+        std::ofstream file{ test_vec, std::ios::binary | std::ios::app };
+        std::vector<char> const old_bytes( 3 * page_size, '\xFF' );
+        file.write( old_bytes.data(), static_cast<std::streamsize>( old_bytes.size() ) );
+    }
+    vec.grow_to( 2 * page_size, value_init );
+    EXPECT_EQ( std::ranges::count( vec, std::uint8_t{ 0 } ), static_cast<std::ptrdiff_t>( vec.size() ) );
 }
 #endif
 

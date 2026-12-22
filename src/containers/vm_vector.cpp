@@ -49,10 +49,10 @@
 #   include <psi/vm/detail/nt.hpp>
 #endif
 
-#include <algorithm> // min
+#include <algorithm> // all_of, clamp, max, min
 #include <atomic>
 #include <cstddef>
-#include <cstring> // memcpy
+#include <cstring> // memcpy, memset
 #include <span>
 //------------------------------------------------------------------------------
 namespace psi::vm
@@ -371,6 +371,29 @@ void * mem_mapping::shrink_to( size_type const target_size ) noexcept
 
     sz = target_size;
     return shrink_to_slow( target_size );
+}
+
+// Fresh memory reads as zeros, but a shrink leaves the old contents behind: in
+// the mapped capacity and, where the mappable object stayed longer than the
+// view, in the pages a growth maps. Only what lies past both is left unwritten.
+void * mem_mapping::grow_to_zeroed( size_type const target_size, header_info::align_t const data_alignment )
+{
+    auto const old_size{ size() };
+    BOOST_ASSUME( target_size >= old_size );
+    size_type used_size{ 0 };
+    if ( has_attached_storage() )
+    {
+        used_size = vm_capacity();
+        // A clone grows with memory of its own, never into the source's object.
+        // (fs_capacity() costs a system call.)
+        if ( ( target_size > used_size ) && !views_privately() )
+            used_size = std::max( used_size, fs_capacity() );
+    }
+    auto * const data     { static_cast<std::byte *>( grow_to( target_size, data_alignment ) ) };
+    auto   const dirty_end{ std::clamp( used_size, old_size, target_size ) };
+    std::memset( data + old_size, 0, dirty_end - old_size );
+    BOOST_ASSERT_MSG( std::all_of( data + dirty_end, data + target_size, []( std::byte const b ) { return b == std::byte{ 0 }; } ), "Broken storage promise to zero-extend" );
+    return data;
 }
 
 void mem_mapping::resize( size_type const target_size )

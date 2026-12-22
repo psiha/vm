@@ -546,6 +546,9 @@ protected:
 
     void * shrink_to( size_type target_size ) noexcept;
 
+    // Exact growth, the new bytes all zero.
+    void * grow_to_zeroed( size_type target_size, header_info::align_t data_alignment );
+
     void resize( size_type target_size );
 
     bool has_extra_capacity() const noexcept
@@ -785,6 +788,8 @@ public:
     template <geometric_growth G = geometric_growth{1, 1}>
     T * storage_grow_to  ( sz_t const target_size )          { return static_cast<T *>( base::template grow_to<G>( to_byte_sz( target_size ), data_alignment ) ); }
     T * storage_shrink_to( sz_t const target_size ) noexcept { return static_cast<T *>( base::         shrink_to ( to_byte_sz( target_size ) ) ); }
+
+    T * storage_grow_to_zeroed( sz_t const target_size ) { return static_cast<T *>( base::grow_to_zeroed( to_byte_sz( target_size ), data_alignment ) ); }
 
     // Opt in to vector<>'s shrink_to_fit(): spare capacity here is file
     // length, so it has to be handed back explicitly - storage_shrink_to( size() )

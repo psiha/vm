@@ -225,6 +225,8 @@ consteval bool vector_destroys_elements() noexcept {
 ///     bool empty() const noexcept
 ///     T* storage_init(size_type)
 ///     T* storage_grow_to(size_type)
+///     T* storage_grow_to_zeroed(size_type) (only with storage_zero_initialized:
+///         exact growth, the new elements all zero bytes)
 ///     T* storage_shrink_to(size_type) noexcept
 ///     void storage_shrink_size_to(size_type) noexcept
 ///     void storage_dec_size() noexcept
@@ -1397,36 +1399,31 @@ public:
         if ( target_size <= current_size ) [[ unlikely ]] {
             return data();
         }
-        auto const data{ grow_to( target_size, no_init ) };
-        auto const uninitialized_space_begin{ &data[ current_size ] };
-        auto const uninitialized_space_size { target_size - current_size };
-        if constexpr ( std::is_trivially_constructible_v<value_type> )
+        if constexpr ( std::is_trivially_constructible_v<value_type> && storage_t::storage_zero_initialized )
         {
-            auto const new_space_bytes    { reinterpret_cast<std::uint8_t *>( data + current_size ) };
-            auto const new_space_byte_size{ static_cast<std::size_t>( uninitialized_space_size ) * sizeof( value_type ) };
-            if constexpr ( storage_t::storage_zero_initialized )
-            {
-                BOOST_ASSERT_MSG
-                (
-                    *std::max_element( new_space_bytes, new_space_bytes + new_space_byte_size ) == 0,
-                    "Broken storage promise to zero-extend"
-                );
-            }
-            else
-            {
-                std::memset( new_space_bytes, 0, new_space_byte_size );
-            }
+            // Only the storage knows which of the new bytes it has held before.
+            return storage_t::storage_grow_to_zeroed( target_size );
         }
         else
         {
-            try {
-                std::uninitialized_value_construct_n( uninitialized_space_begin, uninitialized_space_size );
-            } catch(...) {
-                this->storage_shrink_size_to( current_size );
-                throw;
+            auto const data{ grow_to( target_size, no_init ) };
+            auto const uninitialized_space_begin{ &data[ current_size ] };
+            auto const uninitialized_space_size { target_size - current_size };
+            if constexpr ( std::is_trivially_constructible_v<value_type> )
+            {
+                std::memset( static_cast<void *>( uninitialized_space_begin ), 0, static_cast<std::size_t>( uninitialized_space_size ) * sizeof( value_type ) );
             }
+            else
+            {
+                try {
+                    std::uninitialized_value_construct_n( uninitialized_space_begin, uninitialized_space_size );
+                } catch(...) {
+                    this->storage_shrink_size_to( current_size );
+                    throw;
+                }
+            }
+            return data;
         }
-        return data;
     }
     template <typename U>
     value_type * grow_to( size_type const target_size, U && default_value )
