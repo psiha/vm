@@ -353,15 +353,10 @@ bool mem_mapping::grow_privately( std::size_t const target_size )
 
 void mem_mapping::shrink_privately( std::size_t const target_size ) noexcept( mapping::views_downsizeable )
 {
-    auto * const base      { view_.data() };
-    auto   const mapped_end{ align_up( view_.size(), std::size_t{ page_size } ) };
-    auto   const target_end{ align_up( target_size , std::size_t{ page_size } ) };
     // Unmapped, never truncated: the object stays the source's, and a
     // regrowth maps fresh memory of the clone's own.
-    if ( mapped_end > target_end )
-        BOOST_VERIFY( ::munmap( base + target_end, mapped_end - target_end ) == 0 );
-    object_extent_ = std::min( object_extent_, target_end );
-    static_cast<mapped_span &>( view_ ) = { base, target_size };
+    view_.shrink( target_size );
+    object_extent_ = std::min( object_extent_, align_up( target_size, std::size_t{ page_size } ) );
 }
 
 //------------------------------------------------------------------------------

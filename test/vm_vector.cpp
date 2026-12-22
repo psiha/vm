@@ -20,6 +20,7 @@
 #ifdef _WIN32
 #   include <windows.h>
 #else
+#   include <sys/mman.h>
 #   include <sys/stat.h>
 #endif
 //------------------------------------------------------------------------------
@@ -901,6 +902,43 @@ TEST( vm_vector, release_pages_takes_many_ranges )
     release_many_ranges();
     mem_mapping::allow_release_ranges_at_once( true );
 }
+
+#ifndef _WIN32
+// A shrunk view gives back every whole page past its new end, also when
+// neither size is a whole number of pages.
+TEST( vm_vector, shrink_unmaps_every_page_past_the_new_end )
+{
+    auto const is_mapped{ []( std::byte * const page ) { return ::msync( page, page_size, MS_ASYNC ) == 0; } };
+
+    struct view_sizes { std::size_t before, after; };
+    for
+    (
+        auto const [ before, after ] : std::initializer_list<view_sizes>
+        {
+            { 2 * page_size + 100, page_size + 200     }, // the old tail is shorter than the new one
+            { 9 * page_size + 1  , 2 * page_size + 2   },
+            { 2 * page_size + 100, page_size           }, // new end on a page boundary
+            { 2 * page_size + 100, 2 * page_size + 50  }, // same last page
+        }
+    )
+    {
+        psi::vm::vm_vector<std::byte> vec;
+        vec.map_memory( 1 );
+        auto const header_size{ vec.mapped_size() - vec.capacity() };
+        vec.grow_to( before - header_size, default_init );
+        ASSERT_EQ( vec.mapped_size(), before );
+
+        vec.shrink_to( after - header_size );
+        vec.shrink_to_fit();
+        ASSERT_EQ( vec.mapped_size(), after );
+
+        auto * const base{ vec.data() - header_size };
+        for ( auto page{ align_up( after, std::size_t{ page_size } ) }; page < before; page += page_size )
+            EXPECT_FALSE( is_mapped( base + page ) ) << "view of " << before << " shrunk to " << after << ": page " << page / page_size;
+        EXPECT_TRUE( is_mapped( base + align_down( after - 1, std::size_t{ page_size } ) ) );
+    }
+}
+#endif
 
 //------------------------------------------------------------------------------
 } // namespace psi::vm
