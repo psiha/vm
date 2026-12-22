@@ -1116,18 +1116,28 @@ public:
     template <std::input_iterator InIt>
     iterator insert( const_iterator const position, InIt const first, InIt const last )
     {
-        auto const n{ checked_size( std::distance( first, last ) ) };
-        auto const iter{ make_space_for_insert( position, n ) };
-        if constexpr ( construct_whole_gap<value_type>() ) // see emplace()
-            std::uninitialized_copy_n( first, n, iter );
+        // Counting a single-pass range would consume it.
+        if constexpr ( !std::forward_iterator<InIt> )
+        {
+            // As an lvalue: insert_range() moves out of a temporary range.
+            std::ranges::subrange source{ first, last };
+            return insert_range( position, source );
+        }
         else
         {
-            // the gap = moved-from (live) husks followed by raw storage past the old end
-            auto const live{ live_gap_size( iter, n ) };
-            auto const rest{ std::ranges::copy_n( first, static_cast<std::iter_difference_t<InIt>>( live ), iter ) };
-            std::uninitialized_copy_n( rest.in, n - live, rest.out );
+            auto const n{ checked_size( std::distance( first, last ) ) };
+            auto const iter{ make_space_for_insert( position, n ) };
+            if constexpr ( construct_whole_gap<value_type>() ) // see emplace()
+                std::uninitialized_copy_n( first, n, iter );
+            else
+            {
+                // the gap = moved-from (live) husks followed by raw storage past the old end
+                auto const live{ live_gap_size( iter, n ) };
+                auto const rest{ std::ranges::copy_n( first, static_cast<std::iter_difference_t<InIt>>( live ), iter ) };
+                std::uninitialized_copy_n( rest.in, n - live, rest.out );
+            }
+            return iter;
         }
-        return iter;
     }
 
     //! <b>Requires</b>: position must be a valid iterator of *this.
