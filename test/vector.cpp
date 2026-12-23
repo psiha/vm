@@ -1285,6 +1285,30 @@ TEST( fc_vector_specific, static_capacity )
     EXPECT_EQ( v.capacity(), 16 ); // unchanged
 }
 
+// A capacity of 200 is counted in a std::uint8_t, whose signed counterpart ends at 127.
+TEST( fc_vector_specific, positions_past_the_signed_range_of_size_type )
+{
+    using narrow = fc_vector<int, 200>;
+    static_assert( std::is_same_v<narrow::size_type, std::uint8_t> );
+    static_assert( std::is_same_v<narrow::difference_type, std::iter_difference_t<narrow::iterator>> );
+
+    narrow v;
+    for ( int i{ 0 }; i < 200; ++i )
+        v.push_back( i );
+    ASSERT_EQ( std::to_address( v.nth( 150 ) ), v.data() + 150 );
+
+    auto const after{ v.erase( v.nth( 150 ) ) };
+    ASSERT_EQ( std::to_address( after ), v.data() + 150 );
+    EXPECT_EQ( *after, 151 );
+    EXPECT_EQ( v.size(), 199 );
+    EXPECT_EQ( v[ 149 ], 149 );
+    EXPECT_EQ( v.back(), 199 );
+
+    v.shrink_to( 140 );
+    EXPECT_EQ( v.size(), 140 );
+    EXPECT_EQ( v.back(), 139 );
+}
+
 TEST( fc_vector_specific, DISABLED_implicit_copy )
 {
     // Verify copy constructor is not explicit (was previously explicit)

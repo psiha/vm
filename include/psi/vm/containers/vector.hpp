@@ -46,6 +46,7 @@
 #include <compare>
 #include <concepts>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
@@ -259,7 +260,7 @@ public:
     using       reference        = value_type       &;
     using const_reference        = value_type const &;
     using param_const_ref        = typename value_types::param_const_ref;
-    using difference_type        = std::make_signed_t<size_type>;
+    using difference_type        = std::ptrdiff_t; // the iterators' own: a signed size_type cannot hold the upper half of the indices
     using       iterator         = typename value_types::iterator;
     using const_iterator         = typename value_types::const_iterator;
     using       reverse_iterator = std::reverse_iterator<      iterator>;
