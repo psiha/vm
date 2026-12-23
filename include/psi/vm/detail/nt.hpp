@@ -307,6 +307,21 @@ inline auto const NtMapViewOfSectionEx     { detail::get_nt_proc<NtMapViewOfSect
 inline auto const NtUnmapViewOfSectionEx   { detail::get_nt_proc<NtUnmapViewOfSectionEx_t   >( "NtUnmapViewOfSectionEx"    ) };
 
 ////////////////////////////////////////////////////////////////////////////////
+// Process information
+////////////////////////////////////////////////////////////////////////////////
+
+// Declared by <winternl.h> as a function of ntdll.lib: looked up like the others, so that no import library is needed.
+using NtQueryInformationProcess_t = NTSTATUS (NTAPI*)
+(
+    IN  HANDLE           ProcessHandle,
+    IN  PROCESSINFOCLASS ProcessInformationClass,
+    OUT PVOID            ProcessInformation,
+    IN  ULONG            ProcessInformationLength,
+    OUT PULONG           ReturnLength OPTIONAL
+) noexcept;
+inline auto const NtQueryInformationProcess{ detail::get_nt_proc<NtQueryInformationProcess_t>( "NtQueryInformationProcess" ) };
+
+////////////////////////////////////////////////////////////////////////////////
 // File flush APIs
 ////////////////////////////////////////////////////////////////////////////////
 
