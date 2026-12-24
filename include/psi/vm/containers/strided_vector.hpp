@@ -495,7 +495,7 @@ public:
     static constexpr unsigned max_stride = MaxStride;
 
     using size_type       = typename backing_vector_type::size_type;
-    using difference_type = std::make_signed_t<size_type>;
+    using difference_type = std::ptrdiff_t; // as in vector: an index, also times the stride, fits
 
     using       pointer   = element_type       *;
     using const_pointer   = element_type const *;
