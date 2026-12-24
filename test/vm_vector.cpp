@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -20,6 +21,7 @@
 #ifdef _WIN32
 #   include <windows.h>
 #else
+#   include <sys/mman.h>
 #   include <sys/stat.h>
 #endif
 //------------------------------------------------------------------------------
@@ -900,6 +902,251 @@ TEST( vm_vector, release_pages_takes_many_ranges )
     EXPECT_FALSE( mem_mapping::release_takes_ranges_at_once() );
     release_many_ranges();
     mem_mapping::allow_release_ranges_at_once( true );
+}
+
+#ifndef _WIN32
+// A shrunk view gives back every whole page past its new end, also when
+// neither size is a whole number of pages.
+TEST( vm_vector, shrink_unmaps_every_page_past_the_new_end )
+{
+    auto const is_mapped{ []( std::byte * const page ) { return ::msync( page, page_size, MS_ASYNC ) == 0; } };
+
+    struct view_sizes { std::size_t before, after; };
+    for
+    (
+        auto const [ before, after ] : std::initializer_list<view_sizes>
+        {
+            { 2 * page_size + 100, page_size + 200     }, // the old tail is shorter than the new one
+            { 9 * page_size + 1  , 2 * page_size + 2   },
+            { 2 * page_size + 100, page_size           }, // new end on a page boundary
+            { 2 * page_size + 100, 2 * page_size + 50  }, // same last page
+        }
+    )
+    {
+        psi::vm::vm_vector<std::byte> vec;
+        vec.map_memory( 1 );
+        auto const header_size{ vec.mapped_size() - vec.capacity() };
+        vec.grow_to( before - header_size, default_init );
+        ASSERT_EQ( vec.mapped_size(), before );
+
+        vec.shrink_to( after - header_size );
+        vec.shrink_to_fit();
+        ASSERT_EQ( vec.mapped_size(), after );
+
+        auto * const base{ vec.data() - header_size };
+        for ( auto page{ align_up( after, std::size_t{ page_size } ) }; page < before; page += page_size )
+            EXPECT_FALSE( is_mapped( base + page ) ) << "view of " << before << " shrunk to " << after << ": page " << page / page_size;
+        EXPECT_TRUE( is_mapped( base + align_down( after - 1, std::size_t{ page_size } ) ) );
+    }
+}
+#endif
+
+namespace
+{
+    // Fill with ones, shrink, grow again with value_init: the elements that
+    // come back have to be zero.
+    template <typename Vector>
+    void expect_zeros_after_regrowth( Vector & vec, std::size_t const large, std::size_t const small, bool const release_memory )
+    {
+        vec.grow_to( large, value_init );
+        std::ranges::fill( vec, std::uint8_t{ 0xFF } );
+        vec.shrink_to( small );
+        if ( release_memory )
+            vec.shrink_to_fit();
+        vec.grow_to( large, value_init );
+        EXPECT_EQ( std::ranges::count( vec, std::uint8_t{ 0xFF } ), static_cast<std::ptrdiff_t>( small ) )
+            << large << " -> " << small << ( release_memory ? " (memory released)" : "" );
+    }
+} // anonymous namespace
+
+TEST( vm_vector, value_init_growth_after_a_shrink_gives_zeros )
+{
+    for ( auto const release_memory : { false, true } )
+    {
+        { // within one page: only the size changes
+            psi::vm::vm_vector<std::uint8_t> vec;
+            vec.map_memory();
+            expect_zeros_after_regrowth( vec, 100, 10, release_memory );
+        }
+        { // across pages: the last kept page keeps its tail
+            psi::vm::vm_vector<std::uint8_t> vec;
+            vec.map_memory();
+            expect_zeros_after_regrowth( vec, 5 * page_size + 100, page_size + 10, release_memory );
+        }
+        {
+            auto const test_vec{ "regrow.vec" };
+            std::filesystem::remove( test_vec );
+            psi::vm::vm_vector<std::uint8_t> vec;
+            vec.map_file( test_vec, flags::named_object_construction_policy::create_new );
+            expect_zeros_after_regrowth( vec, 100, 10, release_memory );
+            vec.clear();
+            expect_zeros_after_regrowth( vec, 5 * page_size + 100, page_size + 10, release_memory );
+        }
+    }
+}
+
+// A clone's view can end in the middle of a page. The rest of that page still
+// holds old bytes, and the shorter source object does not cover it.
+TEST( vm_vector, value_init_growth_of_a_clone_after_a_shrink_gives_zeros )
+{
+    for ( auto const release_memory : { false, true } )
+    {
+        psi::vm::vm_vector<std::uint8_t> source;
+        source.map_cow_memory();
+        source.grow_to( 100, value_init );
+        auto clone{ source };
+        expect_zeros_after_regrowth( clone, 5 * page_size + 100, page_size + 10, release_memory );
+    }
+}
+
+#if defined( __linux__ ) && defined( NDEBUG ) // the debug check of the zeros reads every new page
+// The source's object getting longer does not make a clone write what it grows
+// into.
+TEST( vm_vector, value_init_growth_of_a_clone_leaves_fresh_memory_untouched )
+{
+    psi::vm::vm_vector<std::uint8_t> source;
+    source.map_cow_memory();
+    source.grow_to( 100, value_init );
+    auto clone{ source };
+    source.grow_to( 64 * page_size, value_init );
+    clone .grow_to( 32 * page_size, value_init );
+
+    auto * const page{ align_down( clone.data() + 16 * page_size, std::size_t{ page_size } ) };
+    unsigned char residency{ 1 };
+    ASSERT_EQ( ::mincore( page, page_size, &residency ), 0 );
+    EXPECT_EQ( residency & 1, 0 );
+    EXPECT_EQ( clone[ 16 * page_size ], 0 );
+}
+#endif
+
+#ifndef _WIN32
+// A file can be longer than the view of it (a shrink that could not shorten it
+// leaves it so): the bytes the view grows into are then old ones.
+TEST( vm_vector, value_init_growth_into_a_longer_file_gives_zeros )
+{
+    auto const test_vec{ "regrow_longer_file.vec" };
+    std::filesystem::remove( test_vec );
+    psi::vm::vm_vector<std::uint8_t> vec;
+    vec.map_file( test_vec, flags::named_object_construction_policy::create_new );
+    vec.grow_to( 10, value_init );
+    {
+        std::ofstream file{ test_vec, std::ios::binary | std::ios::app };
+        std::vector<char> const old_bytes( 3 * page_size, '\xFF' );
+        file.write( old_bytes.data(), static_cast<std::streamsize>( old_bytes.size() ) );
+    }
+    vec.grow_to( 2 * page_size, value_init );
+    EXPECT_EQ( std::ranges::count( vec, std::uint8_t{ 0 } ), static_cast<std::ptrdiff_t>( vec.size() ) );
+}
+#endif
+
+TEST( vm_vector, open_or_create_creates_a_missing_file_and_keeps_an_existing_one )
+{
+    auto const test_vec{ "open_or_create.vec" };
+    std::filesystem::remove( test_vec );
+    {
+        psi::vm::vm_vector<std::uint32_t> vec;
+        ASSERT_TRUE( vec.map_file( test_vec, flags::named_object_construction_policy::open_or_create )() );
+        EXPECT_TRUE( vec.empty() );
+        vec.append_range({ 1U, 2U, 3U });
+    }
+    {
+        psi::vm::vm_vector<std::uint32_t> vec;
+        ASSERT_TRUE( vec.map_file( test_vec, flags::named_object_construction_policy::open_or_create )() );
+        ASSERT_EQ( vec.size(), 3 );
+        EXPECT_EQ( vec[ 2 ], 3U );
+    }
+}
+
+namespace
+{
+    // 20 bytes: the padding up to the 32 byte data alignment then shows in the
+    // stored header size.
+    struct base_header  { std::uint32_t values[ 5 ]; };
+    struct extra_header { std::uint64_t values[ 4 ]; };
+    // Stricter than the base header: everything after the sizes moves further on.
+    struct alignas( 32 ) aligned_header { std::uint64_t values[ 4 ]; };
+    // Stricter and no longer: it starts further on, with less padding after it.
+    struct alignas( 32 ) derived_header : base_header {};
+
+    // The fields at the start of a file, as sizes_hdr lays them out.
+    struct stored_layout
+    {
+        std::uint32_t data_offset;
+        std::uint32_t hdr_size   : 24;
+        std::uint32_t hdr_offset :  8;
+    };
+
+    bool opens( char const * const file, bool const extendable )
+    {
+        psi::vm::vm_vector<std::uint32_t> vec;
+        auto const result{ vec.map_file( file, flags::named_object_construction_policy::open_existing, header_info{ std::in_place_type<base_header>, extendable } )() };
+        return static_cast<bool>( result );
+    }
+} // anonymous namespace
+
+TEST( vm_vector, a_file_with_a_larger_header_opens_only_as_extendable )
+{
+    auto const test_vec{ "larger_header.vec" };
+    for
+    (
+        auto const written :
+        {
+            header_info{ std::in_place_type<extra_header  > }.add_header<base_header>(),
+            header_info{ std::in_place_type<aligned_header> }.add_header<base_header>(),
+            header_info{ std::in_place_type<derived_header> }
+        }
+    )
+    {
+        std::filesystem::remove( test_vec );
+        {
+            psi::vm::vm_vector<std::uint32_t> vec;
+            ASSERT_TRUE( vec.map_file( test_vec, flags::named_object_construction_policy::create_new, written )() );
+            vec.append_range({ 1U, 2U, 3U });
+        }
+        EXPECT_FALSE( opens( test_vec, false ) );
+        EXPECT_TRUE ( opens( test_vec, true  ) );
+    }
+}
+
+TEST( vm_vector, a_header_that_does_not_fit_the_expected_layout_is_refused )
+{
+    header_info const own   { std::in_place_type<base_header> };
+    header_info const longer{ header_info{ std::in_place_type<extra_header> }.add_header<base_header>() };
+    struct damage { char const * what; header_info written; int data_offset, hdr_size, hdr_offset; };
+    for
+    (
+        auto const & change : std::initializer_list<damage>
+        {
+            // shorter than the client's own bytes
+            { "smaller header"          , own   ,  0, -32, +32 },
+            { "smaller header offset"   , own   ,  0,  +8,  -8 },
+            { "fields that disagree"    , own   ,  0,  +8,   0 },
+            { "misaligned data offset"  , own   , +1,  +1,   0 },
+            // still long enough for an extendable open
+            { "misaligned header offset", longer,  0,  -1,  +1 },
+        }
+    )
+    {
+        auto const test_vec{ "damaged_header.vec" };
+        std::filesystem::remove( test_vec );
+        {
+            psi::vm::vm_vector<std::uint32_t> vec;
+            ASSERT_TRUE( vec.map_file( test_vec, flags::named_object_construction_policy::create_new, change.written )() );
+            vec.grow_to( 64, value_init );
+        }
+        {
+            std::fstream file{ test_vec, std::ios::binary | std::ios::in | std::ios::out };
+            stored_layout layout;
+            file.read( reinterpret_cast<char *>( &layout ), sizeof( layout ) );
+            layout.data_offset = static_cast<std::uint32_t>( static_cast<int>( layout.data_offset ) + change.data_offset );
+            layout.hdr_size    = static_cast<std::uint32_t>( static_cast<int>( layout.hdr_size    ) + change.hdr_size    ) & 0xFF'FFFF;
+            layout.hdr_offset  = static_cast<std::uint32_t>( static_cast<int>( layout.hdr_offset  ) + change.hdr_offset  ) & 0xFF;
+            file.seekp( 0 );
+            file.write( reinterpret_cast<char const *>( &layout ), sizeof( layout ) );
+        }
+        EXPECT_FALSE( opens( test_vec, false ) ) << change.what;
+        EXPECT_FALSE( opens( test_vec, true  ) ) << change.what;
+    }
 }
 
 //------------------------------------------------------------------------------

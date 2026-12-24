@@ -96,13 +96,12 @@ namespace
         // TODO:
         //  - check&document userland wrapper (munmap, UnmapViewOfFile...) behaviours WRT this on all targets
         //  - reconsider where to put this check
-        if ( view.size() != target_size ) {
-            unmap_partial
-            ({
-                align_up  ( view.data() + target_size, commit_granularity ),
-                align_down( view.size() - target_size, commit_granularity )
-            });
-        }
+        // Every whole page past the new end: the page the view ends in goes
+        // too when the new end lies in an earlier one.
+        auto const begin{ align_up( view.data() + target_size, commit_granularity ) };
+        auto const end  { align_up( view.data() + view.size(), commit_granularity ) };
+        if ( begin != end )
+            unmap_partial({ begin, end });
     }
 
 #ifdef _WIN32

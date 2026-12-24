@@ -49,10 +49,10 @@
 #   include <psi/vm/detail/nt.hpp>
 #endif
 
-#include <algorithm> // min
+#include <algorithm> // all_of, clamp, max, min
 #include <atomic>
 #include <cstddef>
-#include <cstring> // memcpy
+#include <cstring> // memcpy, memset
 #include <span>
 //------------------------------------------------------------------------------
 namespace psi::vm
@@ -373,6 +373,29 @@ void * mem_mapping::shrink_to( size_type const target_size ) noexcept
     return shrink_to_slow( target_size );
 }
 
+// Fresh memory reads as zeros, but a shrink leaves the old contents behind: in
+// the mapped capacity and, where the mappable object stayed longer than the
+// view, in the pages a growth maps. Only what lies past both is left unwritten.
+void * mem_mapping::grow_to_zeroed( size_type const target_size, header_info::align_t const data_alignment )
+{
+    auto const old_size{ size() };
+    BOOST_ASSUME( target_size >= old_size );
+    size_type used_size{ 0 };
+    if ( has_attached_storage() )
+    {
+        used_size = vm_capacity();
+        // A clone grows with memory of its own, never into the source's object.
+        // (fs_capacity() costs a system call.)
+        if ( ( target_size > used_size ) && !views_privately() )
+            used_size = std::max( used_size, fs_capacity() );
+    }
+    auto * const data     { static_cast<std::byte *>( grow_to( target_size, data_alignment ) ) };
+    auto   const dirty_end{ std::clamp( used_size, old_size, target_size ) };
+    std::memset( data + old_size, 0, dirty_end - old_size );
+    BOOST_ASSERT_MSG( std::all_of( data + dirty_end, data + target_size, []( std::byte const b ) { return b == std::byte{ 0 }; } ), "Broken storage promise to zero-extend" );
+    return data;
+}
+
 void mem_mapping::resize( size_type const target_size )
 {
     if ( target_size > size() ) {
@@ -435,7 +458,7 @@ mem_mapping::map_file( file_handle file, flags::named_object_construction_policy
         case construction::create_new_or_truncate_existing: created_file = true ; existing_size = 0; break;
         case construction::open_and_truncate_existing     : created_file = true ; existing_size = 0; break;
         case construction::open_existing                  : created_file = false; existing_size = static_cast<std::size_t>( get_size( file ) ); break;
-        case construction::open_or_create                 : existing_size = static_cast<std::size_t>( get_size( file ) ); created_file = ( existing_size != 0 ); break;
+        case construction::open_or_create                 : existing_size = static_cast<std::size_t>( get_size( file ) ); created_file = ( existing_size == 0 ); break;
     }
     BOOST_ASSERT( existing_size == static_cast<std::size_t>( get_size( file ) ) );
     auto const hdr{ unpack( hdr_info ) };
@@ -478,31 +501,32 @@ mem_mapping::map_file( file_handle file, flags::named_object_construction_policy
         // persisted (committed) one, which for a fresh file is 0.
         else
         {
-            auto match{ on_disk_sizes };
-            if ( hdr_info.extendable )
+            // The layout fields are the expected ones - or, for an extendable
+            // header, none of them is smaller (the client header can be longer
+            // and, for a stricter alignment, start and end further on). The
+            // expected header size includes the padding up to the data
+            // alignment, which a longer header that starts further on need not
+            // have: an extendable one only has to hold the client's own bytes.
+            auto const fits{ [ extendable = hdr_info.extendable ]( std::uint32_t const stored, std::uint32_t const expected )
             {
-#           ifdef __GNUC__
-#           pragma GCC diagnostic push
-#           pragma GCC diagnostic ignored "-Wconversion"
-#           endif
-                match.data_offset = std::min( match.data_offset, hdr.data_offset );
-                match.hdr_size    = std::min( match.data_offset, hdr.hdr_size    );
-                match.hdr_offset  = std::min( match.data_offset, hdr.hdr_offset  );
-#           ifdef __GNUC__
-#           pragma GCC diagnostic pop
-#           endif
-            }
-            // The data starts at the persisted offset (of an extendable header
-            // it can lie past the expected one), within the file, and - for a
+                return extendable ? ( stored >= expected ) : ( stored == expected );
+            } };
+            auto const min_hdr_size{ hdr_info.extendable ? hdr_info.final_header_size() : std::uint32_t{ hdr.hdr_size } };
+            // They agree with each other, the header and the data start at the
+            // persisted offsets, aligned and within the file, and - for a
             // strict open - the file holds the length its header records.
             if
             (
-                ( match.data_offset         != hdr.data_offset       ) ||
-                ( match.client_hdr_size()   != hdr.client_hdr_size() ) ||
-                ( on_disk_sizes.data_offset >  mapping_size          ) ||
+                !fits( on_disk_sizes.data_offset, hdr.data_offset ) ||
+                !fits( on_disk_sizes.hdr_size   , min_hdr_size    ) ||
+                !fits( on_disk_sizes.hdr_offset , hdr.hdr_offset  ) ||
+                ( on_disk_sizes.data_offset - on_disk_sizes.hdr_offset != on_disk_sizes.hdr_size ) ||
+                ( on_disk_sizes.hdr_offset  % hdr_info.final_alignment()    != 0 ) ||
+                ( on_disk_sizes.data_offset % hdr_info.data_extra_alignment != 0 ) ||
+                ( on_disk_sizes.data_offset > mapping_size ) ||
                 (
                     ( check == size_check::strict ) &&
-                    ( match.data_size > mapping_size - on_disk_sizes.data_offset )
+                    ( on_disk_sizes.data_size > mapping_size - on_disk_sizes.data_offset )
                 )
             ) [[ unlikely ]]
             {

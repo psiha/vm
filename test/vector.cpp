@@ -17,11 +17,13 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <list>
 #include <numeric>
 #include <set>
 #include <ranges>
 #include <span>
+#include <sstream>
 #include <string>
 #include <variant>
 #include <vector>
@@ -2464,6 +2466,50 @@ TEST( vector_push_back, in_register_arguments_and_braced_init_still_work )
     ASSERT_EQ( views.size(), 2U );
     EXPECT_EQ( views[ 0 ], "literal" );
     EXPECT_EQ( views[ 1 ], "view" );
+}
+
+// A range that can be read only once.
+TEST( vector_insert, single_pass_iterator_pair )
+{
+    std::istringstream source{ "7 8 9" };
+    heap_vector<int, std::uint32_t> v{ 1, 2 };
+    auto const inserted{ v.insert( v.nth( 1 ), std::istream_iterator<int>{ source }, std::istream_iterator<int>{} ) };
+    EXPECT_EQ( inserted, v.nth( 1 ) );
+    EXPECT_TRUE( std::ranges::equal( v, std::array{ 1, 7, 8, 9, 2 } ) );
+}
+
+namespace
+{
+    // A single-pass iterator that knows the distance to the end and yields
+    // references to the caller's strings.
+    struct counted_input_iterator
+    {
+        using iterator_concept  = std::input_iterator_tag;
+        using iterator_category = std::input_iterator_tag;
+        using value_type        = std::string;
+        using difference_type   = std::ptrdiff_t;
+        using pointer           = std::string *;
+        using reference         = std::string &;
+
+        std::string * position{ nullptr };
+
+        reference operator* () const { return *position; }
+        counted_input_iterator & operator++() { ++position; return *this; }
+        counted_input_iterator   operator++( int ) { auto const before{ *this }; ++position; return before; }
+        friend bool            operator==( counted_input_iterator, counted_input_iterator ) = default;
+        friend difference_type operator- ( counted_input_iterator const a, counted_input_iterator const b ) { return a.position - b.position; }
+    };
+    static_assert( std::input_iterator<counted_input_iterator> && !std::forward_iterator<counted_input_iterator> );
+} // anonymous namespace
+
+TEST( vector_insert, single_pass_sized_iterator_pair_copies )
+{
+    std::array<std::string, 2> source{ "a string too long to be stored in place", "another string too long for that" };
+    auto const original{ source };
+    heap_vector<std::string, std::uint32_t> v{ "first", "last" };
+    v.insert( v.nth( 1 ), counted_input_iterator{ source.data() }, counted_input_iterator{ source.data() + source.size() } );
+    EXPECT_EQ( source, original );
+    EXPECT_TRUE( std::ranges::equal( v, std::array<std::string, 4>{ "first", original[ 0 ], original[ 1 ], "last" } ) );
 }
 
 //------------------------------------------------------------------------------
