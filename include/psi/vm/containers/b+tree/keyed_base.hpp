@@ -926,8 +926,7 @@ protected: // 'other'
             if constexpr ( can_preallocate ) {
                 auto const size_to_copy{ static_cast<node_size_type>( std::min<size_type>( leaf.max_values, input_size - count ) ) };
                 BOOST_ASSUME( size_to_copy > 0 );
-                std::copy_n ( p_keys, size_to_copy, &leaf.key( 0 ) );
-                std::advance( p_keys, size_to_copy );
+                p_keys = std::ranges::copy_n( std::move( p_keys ), size_to_copy, &leaf.key( 0 ) ).in;
                 leaf.num_vals  = size_to_copy;
                 // The leaf is being pulled directly off the free list (not via
                 // new_node()), so its persisted dirty bit is whatever the prior

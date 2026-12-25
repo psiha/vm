@@ -25,12 +25,14 @@
 #include <forward_list>
 #include <list>
 #include <fstream>
+#include <iterator>
 #include <numeric>
 #include <optional>
 #include <print>
 #include <random>
 #include <ranges>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <set>
@@ -1834,6 +1836,24 @@ namespace
 // A sorted bulk build fills its inner nodes as well as its leaves: only the
 // last two nodes of a level can be less than full, so the tree comes out as
 // shallow, and made of as few nodes, as the node geometry allows.
+// A range of a known size whose elements can be read only once: the leaves are
+// filled in one pass over it.
+TEST( bp_tree, bulk_insert_reads_a_sized_range_once )
+{
+    int constexpr count{ 5000 }; // several leaves
+    std::stringstream numbers;
+    for ( int number{ 0 }; number < count; ++number )
+        numbers << number << ' ';
+
+    using source = std::counted_iterator<std::istream_iterator<int>>;
+    static_assert( std::sized_sentinel_for<source, source> && !std::forward_iterator<source> );
+
+    bptree_set<int> tree;
+    tree.map_memory();
+    EXPECT_EQ( tree.insert( source{ std::istream_iterator<int>{ numbers }, count }, source{ std::istream_iterator<int>{}, 0 } ), static_cast<std::size_t>( count ) );
+    EXPECT_TRUE( std::ranges::equal( tree, std::views::iota( 0, count ) ) );
+}
+
 TEST( bp_tree, bulk_insert_fills_inner_nodes )
 {
     // In leaves: one more than an inner node holds, which leaves the new
