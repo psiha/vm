@@ -481,9 +481,13 @@ namespace key_sort_detail
                 auto const key_mask{ low_bits( shift ) };
                 auto const size    { static_cast<std::uint32_t>( count ) }; // count <= bucket_limit
                 keys.resize( size, no_init );
-                for ( std::uint32_t k{ 0 }; k < size; ++k )
+                // Consecutive items go through an advancing iterator: indexing
+                // may cost a division (in a container of nodes or chunks).
+                auto source{ first + static_cast<diff_t>( begin ) };
+                auto target{ source };
+                for ( std::uint32_t k{ 0 }; k < size; ++k, ++source )
                 {
-                    item_t const item{ at( begin + k ) };
+                    item_t const item{ *source };
                     BOOST_ASSERT( ( static_cast<std::uint64_t>( item ) & ~item_mask ) == 0 );
                     // With 64-bit items the keys are decided (shift 0) and
                     // nothing is shifted: a shift by 64 is undefined.
@@ -491,8 +495,8 @@ namespace key_sort_detail
                     keys[ k ] = high | static_cast<std::uint64_t>( item );
                 }
                 sort_bucket( std::span<std::uint64_t>{ keys } );
-                for ( std::uint32_t k{ 0 }; k < size; ++k )
-                    at( begin + k ) = static_cast<item_t>( keys[ k ] & item_mask );
+                for ( std::uint32_t k{ 0 }; k < size; ++k, ++target )
+                    *target = static_cast<item_t>( keys[ k ] & item_mask );
                 continue;
             }
             if ( shift == 0 )
@@ -509,8 +513,8 @@ namespace key_sort_detail
             auto const digit_mask{ digits - 1 };
             auto const digit_of  { [ & ]( item_t const item ) { return static_cast<std::uint32_t>( key( item ) >> below ) & digit_mask; } };
             std::array<std::size_t, ( 1U << digit_bits ) + 1> starts{};
-            for ( std::size_t k{ begin }; k < end; ++k )
-                ++starts[ digit_of( at( k ) ) + 1 ];
+            for ( auto it{ first + static_cast<diff_t>( begin ) }, it_end{ first + static_cast<diff_t>( end ) }; it != it_end; ++it )
+                ++starts[ digit_of( *it ) + 1 ];
             for ( std::uint32_t d{ 0 }; d < digits; ++d )
                 starts[ d + 1 ] += starts[ d ];
             std::array<std::size_t, 1U << digit_bits> heads;
