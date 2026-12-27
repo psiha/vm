@@ -34,13 +34,6 @@
 #include <sys/mman.h>
 #ifdef __linux__
 #   include "../../allocation/expand_linux.hpp" // pmd_span
-#   if __has_include( <sys/memfd.h> )
-#       include <sys/memfd.h>
-#   endif
-#   ifndef MFD_CLOEXEC
-#       define MFD_CLOEXEC 0x0001U
-        extern "C" int memfd_create( char const *, unsigned int ) noexcept;
-#   endif
 #endif
 
 #include <unistd.h>

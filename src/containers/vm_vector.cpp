@@ -28,13 +28,6 @@
 #   include "../allocation/expand_linux.hpp" // pmd_span
 #   include <sys/mman.h>
 #   include <fcntl.h>
-#   if __has_include( <sys/memfd.h> )
-#       include <sys/memfd.h>
-#   endif
-#   ifndef MFD_CLOEXEC
-#       define MFD_CLOEXEC 0x0001U
-        extern "C" int memfd_create( char const *, unsigned int ) noexcept;
-#   endif
 #   include <unistd.h> // ftruncate, close, getpid, syscall
 #   include <sys/syscall.h>
 #   include <sys/uio.h> // iovec
