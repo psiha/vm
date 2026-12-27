@@ -72,6 +72,7 @@ set( vm_test_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/inplace_merge.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/lookup_threshold.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/mmap_threshold.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/page_size.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/populate.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/reserving_mapped_view.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/small_vector.cpp"
@@ -83,6 +84,8 @@ set( vm_test_sources
 )
 
 add_executable( vm_unit_tests EXCLUDE_FROM_ALL ${vm_test_sources} )
+# It checks what page_size.hpp alone includes, so the precompiled header stays out.
+set_source_files_properties( "${CMAKE_CURRENT_SOURCE_DIR}/page_size.cpp" PROPERTIES SKIP_PRECOMPILE_HEADERS ON )
 target_link_libraries( vm_unit_tests PRIVATE GTest::gtest_main psi::vm )
 # Some tests compare psi.vm's containers with Boost.Container's, or give psi.vm's
 # allocators to Boost.Container's containers. Boost.Container's headers include
