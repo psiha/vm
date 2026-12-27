@@ -159,7 +159,17 @@ if ( CMAKE_SYSTEM_NAME MATCHES "Linux" )
   target_compile_definitions( psi_vm PRIVATE _GNU_SOURCE )
 endif()
 
-# Minimum Windows version: Win11 (placeholder VM APIs guaranteed available)
+# Minimum Windows version: Win11 (placeholder VM APIs guaranteed available).
+# A project that needs a newer Windows sets PSI_VM_NTDDI_VERSION before it
+# includes this file instead of defining NTDDI_VERSION a second time.
 if ( WIN32 )
-  target_compile_definitions( psi_vm PUBLIC NTDDI_VERSION=0x0A00000E )
+  set( psi_vm_minimum_ntddi_version 0x0A00000E )
+  if ( NOT PSI_VM_NTDDI_VERSION )
+    set( PSI_VM_NTDDI_VERSION ${psi_vm_minimum_ntddi_version} )
+  endif()
+  math( EXPR psi_vm_ntddi_version_margin "${PSI_VM_NTDDI_VERSION} - ${psi_vm_minimum_ntddi_version}" )
+  if ( psi_vm_ntddi_version_margin LESS 0 )
+    message( FATAL_ERROR "PSI_VM_NTDDI_VERSION is ${PSI_VM_NTDDI_VERSION}: psi::vm needs at least ${psi_vm_minimum_ntddi_version}" )
+  endif()
+  target_compile_definitions( psi_vm PUBLIC NTDDI_VERSION=${PSI_VM_NTDDI_VERSION} )
 endif()
