@@ -161,6 +161,7 @@ All configurations are tested in both **Debug** and **Release** builds.
 - **C++23**-capable compiler (see table above)
 - **Ninja** (recommended) or Visual Studio generator
 - Dependencies are fetched automatically via [CPM.cmake](https://github.com/cpm-cmake/CPM.cmake)
+- Windows: `NTDDI_VERSION` is `0x0A00000E` or newer. Set `PSI_VM_NTDDI_VERSION` before adding psi.vm to require a newer version
 
 ### Quick start
 
