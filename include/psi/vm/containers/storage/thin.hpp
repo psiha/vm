@@ -27,6 +27,7 @@
 #include <psi/vm/containers/fwd.hpp>
 #include <psi/vm/containers/growth_policy.hpp>
 #include <psi/vm/containers/is_trivially_moveable.hpp>
+#include <psi/vm/containers/ordered_pointer.hpp>
 #include <psi/vm/containers/storage/heap.hpp> // heap_block_ops
 
 #include <psi/build/attributes.hpp>
@@ -35,6 +36,7 @@
 #include <boost/assert.hpp>
 
 #include <algorithm>
+#include <atomic> // std::memory_order
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -93,6 +95,9 @@ PSI_WARNING_MSVC_DISABLE( 5030 ) // unrecognized attribute
 ///
 /// The Allocator (void: default_allocator) counts bytes and has no state: there
 /// is no room for it in one pointer.
+///
+/// The pointer also tells other threads whether the vector is filled: see
+/// vector::assign( vector &&, std::memory_order ).
 ///
 /// T and Header can be incomplete where the class is instantiated.
 ////////////////////////////////////////////////////////////////////////////////
@@ -183,6 +188,7 @@ public:
 
     [[ nodiscard, gnu::pure ]] value_type       * data()       noexcept { return p_elements_; }
     [[ nodiscard, gnu::pure ]] value_type const * data() const noexcept { return p_elements_; }
+    [[ nodiscard            ]] value_type const * data( std::memory_order const order ) const noexcept { return detail::ordered_load( p_elements_, order ); }
 
     [[ nodiscard ]] Header       & header()       noexcept PSI_LIFETIMEBOUND { return *header_in_block(); }
     [[ nodiscard ]] Header const & header() const noexcept PSI_LIFETIMEBOUND { return *header_in_block(); }
@@ -257,6 +263,12 @@ public:
     }
     void storage_dec_size() noexcept { BOOST_ASSUME( size() >= 1          ); --size_in_block(); }
     void storage_inc_size() noexcept { BOOST_ASSERT( size() <  capacity() ); ++size_in_block(); } // not assumed: capacity() calls the allocator
+
+    //! See vector::assign( vector &&, std::memory_order ).
+    void storage_assign( thin_storage && source, std::memory_order const order ) noexcept
+    {
+        detail::ordered_store( p_elements_, std::exchange( source.p_elements_, nullptr ), order );
+    }
 
     void storage_free() noexcept
     {

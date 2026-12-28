@@ -6,15 +6,24 @@
 /// with -fsanitize=thread to have a wrong order of the writes reported.
 ////////////////////////////////////////////////////////////////////////////////
 //------------------------------------------------------------------------------
+#include <psi/vm/allocators/crt.hpp>
 #include <psi/vm/containers/box.hpp>
+#include <psi/vm/containers/fc_vector.hpp>
+#include <psi/vm/containers/heap_vector.hpp>
+#include <psi/vm/containers/small_vector.hpp>
+#include <psi/vm/containers/storage/mmap_threshold.hpp>
+#include <psi/vm/containers/thin_vector.hpp>
+#include <psi/vm/containers/vm_vector.hpp>
 
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <cstdint>
 #include <exception>
+#include <forward_list>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -43,6 +52,37 @@ namespace
     // the source keeps its value
     static_assert( not_fillable<box<std::string, box_options{ .shallow_moves = false }>> );
 
+    template <typename T>
+    concept has_ordered_data = requires( T const v ) { v.data( std::memory_order_acquire ); };
+
+    using ints = std::uint32_t;
+    static_assert(     fillable<thin_vector<ints>>           &&  has_ordered_data<thin_vector<ints>> );
+    static_assert(     fillable<heap_vector<ints>>           &&  has_ordered_data<heap_vector<ints>> );
+    static_assert( not_fillable<fc_vector<ints, 4>>          && !has_ordered_data<fc_vector<ints, 4>> );
+    static_assert( not_fillable<small_vector<ints, 4>>       && !has_ordered_data<small_vector<ints, 4>> );
+    static_assert( not_fillable<mmap_threshold_vector<ints>> && !has_ordered_data<mmap_threshold_vector<ints>> );
+    static_assert( not_fillable<vm_vector<ints>>             && !has_ordered_data<vm_vector<ints>> );
+
+    // An allocator with state: it moves with the block.
+    struct numbered_allocator : crt_allocator<std::byte, std::uint32_t>
+    {
+        std::uint32_t number{ 0 };
+    };
+
+    struct header { std::uint32_t value{ 5 }; };
+
+    using uncached_vector = heap_vector<std::uint32_t, std::size_t, heap_options{ .cache_capacity = false }>;
+
+    struct throwing_header
+    {
+        static constexpr bool is_trivially_moveable{ true };
+        static inline    bool armed{ false }; // the next constructor throws
+
+        throwing_header() { if ( std::exchange( armed, false ) ) throw std::runtime_error{ "header" }; }
+
+        int value{ 4 };
+    };
+
     struct alignas( 64 ) over_aligned
     {
         over_aligned( std::uint32_t const v ) : value{ v }, copy{ v } {}
@@ -62,6 +102,36 @@ namespace
         static box<T> make  ( std::uint32_t const n ) { return box<T>{ T( n ) }; }
         static bool   holds ( box<T> const & b, std::uint32_t const n ) { return *b == n; }
     };
+
+    template <typename Storage, geometric_growth growth, bool incomplete>
+    struct access<vector<Storage, growth, incomplete>>
+    {
+        using V = vector<Storage, growth, incomplete>;
+
+        static bool filled( V const & v, std::memory_order const order ) { return v.data( order ) != nullptr; }
+        static V    make  ( std::uint32_t const n ) // n elements: none is a value too
+        {
+            V v;
+            for ( std::uint32_t i{ 0 }; i < n; ++i )
+                v.push_back( typename V::value_type( n + i ) );
+            if constexpr ( requires { v.header().value; } )
+                if ( n )
+                    v.header().value = n;
+            return v;
+        }
+        static bool holds( V const & v, std::uint32_t const n )
+        {
+            if ( v.size() != n || v.capacity() < n )
+                return false;
+            if constexpr ( requires { v.header().value; } )
+                if ( v.header().value != ( n ? n : header{}.value ) )
+                    return false;
+            for ( std::uint32_t i{ 0 }; i < n; ++i )
+                if ( !( v[ i ] == n + i ) )
+                    return false;
+            return true;
+        }
+    };
 } // anonymous namespace
 
 
@@ -70,7 +140,13 @@ class ordered_assign : public testing::Test {};
 
 using shared_values = testing::Types<
     box<std::uint32_t>,
-    box<over_aligned>
+    box<over_aligned>,
+    thin_vector<std::uint32_t>,
+    thin_vector<over_aligned>,
+    thin_vector<std::uint32_t, std::uint32_t, header>,
+    heap_vector<std::uint32_t>,
+    heap_vector<over_aligned>,
+    uncached_vector
 >;
 TYPED_TEST_SUITE( ordered_assign, shared_values );
 
@@ -189,6 +265,142 @@ TEST( ordered_assign_box, hands_over_the_value )
     EXPECT_EQ   ( &*target, value );
 }
 
+template <typename Vector>
+class ordered_assign_vector : public testing::Test {};
+
+using filled_vectors = testing::Types<
+    thin_vector<std::uint32_t>,
+    thin_vector<over_aligned>,
+    thin_vector<std::uint32_t, std::uint32_t, header>,
+    heap_vector<std::uint32_t>,
+    heap_vector<over_aligned>,
+    uncached_vector
+>;
+TYPED_TEST_SUITE( ordered_assign_vector, filled_vectors );
+
+TYPED_TEST( ordered_assign_vector, hands_over_the_block )
+{
+    using value = access<TypeParam>;
+    auto source{ value::make( 9 ) };
+    source.reserve( 50 );
+    auto const * const elements{ source.data() };
+    auto         const capacity{ source.capacity() };
+    TypeParam target;
+    EXPECT_EQ( target.data( std::memory_order_acquire ), nullptr );
+    target.publish( std::move( source ) );
+    EXPECT_EQ  ( target.data( std::memory_order_acquire ), elements );
+    EXPECT_EQ  ( target.capacity(), capacity );
+    EXPECT_TRUE( value::holds( target, 9 ) );
+    EXPECT_EQ  ( source.data( std::memory_order_acquire ), nullptr );
+    EXPECT_EQ  ( source.size    (), 0U );
+    EXPECT_EQ  ( source.capacity(), 0U );
+}
+
+TYPED_TEST( ordered_assign_vector, filled_with_no_elements_is_filled )
+{
+    using value = access<TypeParam>;
+
+    TypeParam never_allocated;
+    TypeParam shrunk;
+    shrunk.reserve( 1 );
+    shrunk.shrink_to_fit(); // may free the block
+    for ( auto * const source : { &never_allocated, &shrunk } )
+    {
+        TypeParam target;
+        target.publish( std::move( *source ) );
+        EXPECT_NE  ( target.data( std::memory_order_acquire ), nullptr );
+        EXPECT_TRUE( value::holds( target, 0 ) );
+
+        TypeParam const plain_copy{ target };
+        TypeParam       copy;
+        copy.assign( TypeParam{ plain_copy }, std::memory_order_release );
+        EXPECT_NE  ( copy.data( std::memory_order_acquire ), nullptr );
+        EXPECT_TRUE( value::holds( copy, 0 ) );
+
+        target.clear();
+        EXPECT_NE( target.data( std::memory_order_acquire ), nullptr );
+        target = {}; // assigns no elements
+        EXPECT_NE( target.data( std::memory_order_acquire ), nullptr );
+        target = TypeParam{};
+        EXPECT_EQ( target.data( std::memory_order_acquire ), nullptr );
+    }
+}
+
+// Whether shrink_to_fit() gives up the block of a vector without elements is up
+// to the storage. Either way the vector stays usable, and without one it can be
+// filled again.
+TYPED_TEST( ordered_assign_vector, shrink_to_fit_on_a_filled_empty_vector )
+{
+    using value = access<TypeParam>;
+
+    TypeParam target;
+    target.assign( TypeParam{}, std::memory_order_release );
+    target.shrink_to_fit();
+    EXPECT_TRUE( value::holds( target, 0 ) );
+    if ( !target.data( std::memory_order_acquire ) )
+    {
+        target.assign( value::make( 3 ), std::memory_order_release );
+        EXPECT_TRUE( value::holds( target, 3 ) );
+    }
+}
+
+TEST( ordered_assign_block, releasing_the_memory_of_an_empty_vector_makes_it_not_filled )
+{
+    using plain  = thin_vector<std::uint32_t>;
+    using headed = thin_vector<std::uint32_t, std::uint32_t, header>;
+
+    plain shrunk;
+    shrunk.assign( plain{}, std::memory_order_release );
+    shrunk.shrink_to_fit();
+    EXPECT_EQ( shrunk.data( std::memory_order_acquire ), nullptr );
+
+    // the header keeps its block
+    headed kept;
+    kept.assign( headed{}, std::memory_order_release );
+    kept.shrink_to_fit();
+    EXPECT_NE( kept.data( std::memory_order_acquire ), nullptr );
+
+    // assign() from iterators releases as shrink_to_fit() does
+    std::forward_list<std::uint32_t> const nothing;
+    plain assigned;
+    assigned.assign( plain{}, std::memory_order_release );
+    assigned.assign( nothing.begin(), nothing.end() );
+    EXPECT_EQ( assigned.data( std::memory_order_acquire ), nullptr );
+
+    // as does taking over a copy that has no block
+    plain target;
+    target.assign( plain{}, std::memory_order_release );
+    target = plain{ target };
+    EXPECT_EQ( target.data( std::memory_order_acquire ), nullptr );
+}
+
+TEST( ordered_assign_block, takes_over_the_state_of_the_allocator )
+{
+    using storage = heap_storage<std::uint32_t, std::uint32_t, numbered_allocator>;
+    numbered_allocator allocator;
+    allocator.number = 7;
+    vector<storage> source{ storage{ allocator } };
+    source.push_back( 3 );
+    vector<storage> target;
+    target.assign( std::move( source ), std::memory_order_release );
+    EXPECT_EQ( target.get_allocator().number, 7U );
+    EXPECT_EQ( target.front(), 3U );
+}
+
+// The block that a source without one gets is made inside assign().
+TEST( ordered_assign_block, a_throw_leaves_the_target_not_filled )
+{
+    using vec_t = thin_vector<std::uint32_t, std::uint32_t, throwing_header>;
+    vec_t target;
+    throwing_header::armed = true;
+    EXPECT_THROW( target.assign( vec_t{}, std::memory_order_release ), std::runtime_error );
+    EXPECT_EQ( target.data( std::memory_order_acquire ), nullptr );
+
+    target.assign( vec_t{}, std::memory_order_release );
+    EXPECT_NE( target.data( std::memory_order_acquire ), nullptr );
+    EXPECT_EQ( target.header().value, 4 );
+}
+
 #ifndef NDEBUG
 TEST( ordered_assign_box, refuses_a_full_target_and_an_empty_source )
 {
@@ -210,6 +422,25 @@ TEST( ordered_assign_box, refuses_an_order_that_does_not_fit_the_operation )
     EXPECT_TRUE ( target.empty( std::memory_order_relaxed ) );
     target.assign( box<int>{ 1 }, std::memory_order_seq_cst );
     EXPECT_FALSE( target.empty( std::memory_order_seq_cst ) );
+}
+
+TYPED_TEST( ordered_assign_vector, refuses_a_target_that_has_a_block )
+{
+    using value = access<TypeParam>;
+    auto      full { value::make( 2 ) };
+    TypeParam empty;
+    empty.assign( TypeParam{}, std::memory_order_release );
+    EXPECT_DEATH( full .assign( value::make( 3 ), std::memory_order_release ), "" );
+    EXPECT_DEATH( empty.assign( value::make( 3 ), std::memory_order_release ), "" );
+}
+
+TYPED_TEST( ordered_assign_vector, refuses_an_order_that_does_not_fit_the_operation )
+{
+    TypeParam target;
+    EXPECT_DEATH( target.assign( TypeParam{}, std::memory_order_relaxed ), "" );
+    EXPECT_DEATH( target.assign( TypeParam{}, std::memory_order_acquire ), "" );
+    EXPECT_DEATH( static_cast<void>( target.data( std::memory_order_release ) ), "" );
+    EXPECT_DEATH( static_cast<void>( target.data( std::memory_order_acq_rel ) ), "" );
 }
 #endif
 

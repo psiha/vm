@@ -71,30 +71,36 @@ The container system is built on a single **`vector<Storage, Growth>`** class te
 
 ### Filling a value once, under readers
 
-One thread can fill a `box` while other threads check it, without a lock or a separate flag. Its pointer is the flag: null means not filled.
+One thread can fill a `box`, a `thin_vector` or a `heap_vector` while other threads check it, without a lock or a separate flag. Its pointer is the flag: null means not filled.
 
 | Type | Check | Fill |
 |------|-------|------|
 | `box<T>` | `!b.empty( std::memory_order_acquire )` | `b.publish( std::move( source ) )` |
+| `thin_vector`, `heap_vector` | `v.data( std::memory_order_acquire ) != nullptr` | `v.publish( std::move( source ) )` |
 
 ```cpp
-table const & get() const
+mutable std::mutex       mutex_;
+mutable heap_vector<int> values_;
+
+std::span<int const> values() const
 {
-    if ( table_.empty( std::memory_order_acquire ) )
+    if ( !values_.data( std::memory_order_acquire ) )
     {
         std::lock_guard const lock{ mutex_ }; // one builder at a time
-        if ( table_.empty( std::memory_order_relaxed ) )
-            table_.publish( box<table>{ build() } );
+        if ( !values_.data( std::memory_order_relaxed ) )
+            values_.publish( compute() );
     }
-    return *table_; // plain reads
+    return values_; // plain reads
 }
 ```
 
-- After a check with `std::memory_order_acquire` that finds the value, everything in it can be read with plain accesses. With `std::memory_order_relaxed` the check only answers the question. After a check that finds nothing, nothing else may be read.
-- `publish( source )` is `assign( source, std::memory_order_release )`. For `seq_cst` use `assign` with that order.
+- After a check with `std::memory_order_acquire` that finds the value, everything in it can be read with plain accesses. With `std::memory_order_relaxed` the check only answers the question. After a check that finds nothing, nothing else, such as the size of a vector, may be read.
+- `publish( source )` is `assign( source, std::memory_order_release )`. For `seq_cst` use `assign` with that order. `publish` has no order that could be left out, while a vector's `assign` without its order compiles and is not safe under readers.
 - The check takes `relaxed`, `acquire` or `seq_cst`, and `assign` takes `release` or `seq_cst`. Anything else is a programming error, which is asserted.
-- Only an empty target can be filled. That is a precondition: it is asserted, and without assertions breaking it is undefined behaviour. While there are readers a filled value may not be changed, replaced, moved from or destroyed: no memory order says when the last reader is done with the old one.
+- **A vector is filled while it has a block**, and `publish` gives it one also when there are no elements. An operation that releases memory or exchanges blocks, such as `shrink_to_fit()`, can take the block away. The comment of `assign( vector &&, std::memory_order )` in `vector.hpp` lists which operations keep the block and which can lose it. A copy of an empty vector need not have a block, so fill the copy with `publish` too. Once there are no readers, `v = vector_type{}` makes a vector not filled again.
+- Only a target that is not filled can be filled. That is a precondition: it is asserted, and without assertions breaking it is undefined behaviour. While there are readers a filled value may not be changed, replaced, moved from or destroyed: no memory order says when the last reader is done with the old one.
 - What the value contains does not become thread safe.
+- `fc_vector`, `small_vector`, `mmap_threshold_vector` and `vm_vector` have no single pointer that could decide, so neither `publish` nor the `assign` with an order compiles for them. A `box` of one works.
 
 ### Allocators
 

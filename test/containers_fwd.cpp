@@ -42,6 +42,7 @@ namespace
     auto count( elements const & v ) { return v.size(); }
     bool none ( elements const & v ) { return v.empty() && !v.data(); }
     bool built( psi::vm::box<element> const & b ) { return !b.empty( std::memory_order_acquire ); }
+    bool built( elements const & v ) { return v.data( std::memory_order_acquire ) != nullptr; }
 } // anonymous namespace
 
 #include <gtest/gtest.h>
@@ -87,10 +88,12 @@ TEST( containers_fwd, elements_can_be_incomplete_until_they_are_used )
     source.headed.push_back( { 7, "text" } );
     source.headed.header().value = 9;
 
-    EXPECT_TRUE( built( source.one ) );
+    EXPECT_TRUE( built( source.one  ) );
+    EXPECT_TRUE( built( source.many ) );
 
     holder const target{ std::move( source ) };
-    EXPECT_FALSE( built( source.one ) );
+    EXPECT_FALSE( built( source.one  ) );
+    EXPECT_FALSE( built( source.many ) );
     EXPECT_EQ( count( source.many ), 0U );
     EXPECT_EQ( count( target.many ), 5U );
     EXPECT_EQ( sum( target.many ), 10 );

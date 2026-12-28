@@ -44,6 +44,7 @@
 #include <boost/config_ex.hpp>
 
 #include <algorithm>
+#include <atomic> // std::memory_order
 #include <compare>
 #include <concepts>
 #include <climits>
@@ -241,6 +242,11 @@ consteval bool vector_destroys_elements() noexcept {
 ///     T* storage_init_like(Storage const &) (for a storage that holds more than
 ///         the elements: storage_init() for the size of the other storage, with
 ///         the rest copied from it)
+///     T const* data(std::memory_order) const noexcept and
+///     void storage_assign(Storage &&, std::memory_order) noexcept (for a
+///         storage whose data() is null exactly while it has no block: a load of
+///         that pointer, and a move into a storage without a block that writes
+///         the pointer last, both with the given order)
 ///
 /// A gsl::Owner (it owns the elements it views), so clang warns, as it does for
 /// the standard containers, when a gsl::Pointer (a std::span, an
@@ -493,7 +499,8 @@ public:
     //! <b>Complexity</b>: Linear to n.
     //!
     //! A shorter range releases the capacity past the new size, as
-    //! shrink_to_fit() does.
+    //! shrink_to_fit() does, so an empty one can leave the vector without a
+    //! block: not filled, as the ordered assign() calls it.
     template <std::input_iterator It, typename Sentinel = It>
     requires std::sentinel_for<Sentinel, It>
     void assign( It first, Sentinel const last )
@@ -595,6 +602,49 @@ public:
     void assign( vector && other ) noexcept( std::is_nothrow_move_assignable_v<vector> )
     {
         *this = std::move( other );
+    }
+
+    //! <b>Effects</b>: Fills a vector that has no block, and that other threads
+    //!   may be asking data( order ), from source, which is another vector. The
+    //!   order is std::memory_order_release (or seq_cst). One thread at a time
+    //!   may do it, and as long as there are readers nothing may change the
+    //!   vector afterwards.
+    //!
+    //! A vector is filled while it has a block, and a source without one gets
+    //! one first, also when it has no elements. An empty vector keeps its block
+    //! through whatever only changes the size or adds room: clear(), resize(),
+    //! erase(), pop_back(), reserve() and v = {}. It can lose it, and then reads
+    //! as not filled, to whatever hands memory back or exchanges blocks:
+    //! shrink_to_fit(), assign() from iterators or from a range of unknown size,
+    //! an assignment from another vector, swap(), moving from it and, where the
+    //! storage has it, release(). (A copy of an empty vector need not have a
+    //! block; fill it with this function too.)
+    //!
+    //! That *this has no block and that source is another vector are
+    //! preconditions: they are asserted, and without assertions breaking them is
+    //! undefined behaviour. There is no such operation for a vector that has a
+    //! block: a reader could still be using it, and no memory order says when it
+    //! can be freed.
+    //!
+    //! <b>Throws</b>: If allocating that block throws. *this is then unchanged.
+    void assign( vector && source, std::memory_order const order )
+    requires requires( storage_t & s ) { s.storage_assign( std::move( s ), order ); }
+    {
+        BOOST_ASSERT_MSG( !storage_t::data(), "the ordered assign only fills a vector without a block" );
+        BOOST_ASSERT_MSG( this != &source   , "the ordered assign takes the block of another vector" );
+        // The pointer tells the readers that the vector is filled, so an empty result
+        // needs a block too: without one it would read as not filled and be computed again.
+        if ( !source.storage_t::data() )
+            source.reserve( 1 );
+        storage_t::storage_assign( std::move( source ), order );
+    }
+    //! The ordered assign() with std::memory_order_release. It has no order that
+    //! could be left out, while assign() without its order compiles and is not
+    //! safe under readers.
+    void publish( vector && source )
+    requires requires( storage_t & s ) { s.storage_assign( std::move( s ), std::memory_order_release ); }
+    {
+        assign( std::move( source ), std::memory_order_release );
     }
     template <std::ranges::range Rng>
     void assign_range( Rng && data ) { assign( std::forward<Rng>( data ) ); }
@@ -733,6 +783,8 @@ public:
     }
 
     //! <b>Effects</b>: Releases capacity beyond size() back to the storage.
+    //! A vector without elements can lose its whole block here, and is then not
+    //! filled, as the ordered assign() calls it.
     //!
     //! Of the verbs that reduce size() this is the one that promises to
     //! release memory (with assign() from a shorter range, which also hands
@@ -879,6 +931,16 @@ public:
 
     [[ nodiscard, gnu::pure ]]       pointer data()       noexcept PSI_LIFETIMEBOUND { return storage_t::data(); }
     [[ nodiscard, gnu::pure ]] const_pointer data() const noexcept PSI_LIFETIMEBOUND { return storage_t::data(); }
+
+    //! data() for a thread that may race the one that fills the vector with the
+    //! ordered assign(). Null: not filled, and nothing else of the vector, not
+    //! even size(), may be read. Not null with std::memory_order_acquire: all of
+    //! it can be read. std::memory_order_relaxed only tells whether it is filled.
+    [[ nodiscard ]] const_pointer data( std::memory_order const order ) const noexcept PSI_LIFETIMEBOUND
+    requires requires( storage_t const & s ) { s.data( order ); }
+    {
+        return storage_t::data( order );
+    }
 
     [[ nodiscard, gnu::pure ]] auto span( this auto && self PSI_LIFETIMEBOUND ) noexcept { return std::span( self.data(), self.size() ); }
 
