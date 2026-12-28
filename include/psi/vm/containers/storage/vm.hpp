@@ -5,7 +5,8 @@
 /// vm_storage<T> (typed wrapper with storage_* interface for vector<>).
 ///
 /// mem_mapping manages memory-mapped (VM) regions with optional file
-/// backing, COW copy semantics, and header support for persistent containers.
+/// backing, COW copy semantics, and header support for persistent containers. The
+/// mapping itself and its resizing are resizable_mapping's.
 ///
 /// vm_storage<T> wraps mem_mapping with T-typed size/pointer conversion
 /// and provides the storage_* interface that vector<Storage> expects.
@@ -27,6 +28,7 @@
 #include <psi/vm/containers/vector.hpp>
 #include <psi/vm/mapping/mapping.hpp>
 #include <psi/vm/mapped_view/mapped_view.hpp>
+#include <psi/vm/mapped_view/resizable_mapping.hpp>
 #include <psi/vm/mappable_objects/file/file.hpp>
 #include <psi/vm/mappable_objects/file/utility.hpp>
 
@@ -230,11 +232,11 @@ enum class size_check : bool { strict, relaxed };
 PSI_WARNING_DISABLE_PUSH()
 PSI_WARNING_CLANGCL_DISABLE( -Wignored-attributes )
 
-class [[ clang::trivial_abi ]] mem_mapping
+class [[ clang::trivial_abi ]] mem_mapping : private resizable_mapping
 {
 public:
-    using value_type = std::byte;
-    using  size_type = std::size_t;
+    using resizable_mapping::value_type;
+    using resizable_mapping:: size_type;
 
     mem_mapping( mem_mapping && ) = default;
     mem_mapping & operator=( mem_mapping && ) = default;
@@ -311,12 +313,12 @@ public:
     //! <b>Complexity</b>: Constant.
     void shrink_to_fit() noexcept;
 
-    void unmap() noexcept { view_.unmap(); }
+    using resizable_mapping::unmap;
 
     void close() noexcept;
 
-    [[ nodiscard, gnu::pure ]] size_type storage_size() const noexcept { return get_size( mapping_ ); }
-    [[ nodiscard, gnu::pure ]] size_type  mapped_size() const noexcept { return view_.size(); }
+    using resizable_mapping::storage_size;
+    using resizable_mapping:: mapped_size;
 
     void                              flush_async   ()       noexcept {        flush_async   ( 0, mapped_size() ); }
     err::fallible_result<void, error> flush_blocking()       noexcept { return flush_blocking( 0, mapped_size() ); }
@@ -339,11 +341,11 @@ public:
     void                              flush_async   ( size_type beginning, size_type size )       noexcept;
     err::fallible_result<void, error> flush_blocking( size_type beginning, size_type size )       noexcept;
 
-    [[ nodiscard, gnu::pure ]] bool file_backed() const noexcept { return mapping_.is_file_based(); }
+    using resizable_mapping::file_backed;
 
     [[ nodiscard, gnu::pure ]] bool has_attached_storage() const noexcept { return static_cast<bool>( mapping_ ); }
 
-    auto underlying_file() const noexcept { return mapping_.underlying_file(); }
+    using resizable_mapping::underlying_file;
 
     //! Makes the backing file sparse (see vm::make_sparse()): capacity the
     //! container grows by afterwards occupies no disk space until written.
@@ -570,9 +572,6 @@ protected:
     }
 
 private:
-    err::result_or_error<void, error>
-    map( file_handle file, std::size_t mapping_size ) noexcept;
-
     static constexpr sizes_hdr unpack( header_info ) noexcept;
 
     struct live_length;
@@ -611,8 +610,6 @@ private:
     size_type client_to_storage_size( size_type sz ) const noexcept;
 
 private:
-    extendable_mapped_view view_;
-    mapping                mapping_;
     // The live (in-flight) length. The persisted copy in sizes_hdr::data_size
     // is deliberately NOT updated by growth/shrinkage - see size() and
     // committed_size(). A move hands it over and leaves zero behind, so it is

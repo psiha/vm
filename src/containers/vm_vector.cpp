@@ -81,8 +81,7 @@ void mem_mapping::close() noexcept
     // by definition does not reach here, which is precisely why the persisted
     // length then still denotes the last committed extent.
     publish_size();
-    unmap();
-    mapping_.close();
+    resizable_mapping::close();
     live_size_     = 0;
     object_extent_ = 0;
 #if PSI_VM_HUGE_PAGE_MAX_COVERAGE && defined( __linux__ ) && !defined( __ANDROID__ )
@@ -100,18 +99,9 @@ void mem_mapping::close() noexcept
 void mem_mapping::flush_async( std::size_t const beginning, std::size_t const size ) noexcept
 {
     if ( beginning == 0 ) { publish_size(); }
-#ifdef __linux__
-    // MS_ASYNC does nothing on Linux (dirty pages of shared mappings are
-    // already tracked by the kernel and written when it decides);
-    // sync_file_range starts the writeback now without waiting. The view
-    // maps the file from offset 0, so view offsets are file offsets. For a
-    // mapping without a file the call just fails (or has nothing to write).
-    ::sync_file_range( mapping_.underlying_file().value, static_cast<off_t>( beginning ), static_cast<off_t>( size ), SYNC_FILE_RANGE_WRITE ); // fire-and-forget, like msync( MS_ASYNC )
-#else
-    vm::flush_async( mapped_span({ view_.subspan( beginning, size ) }) );
-#endif
+    resizable_mapping::flush_async( beginning, size );
 }
-err::fallible_result<void, error> mem_mapping::flush_blocking( std::size_t const beginning, std::size_t const size )       noexcept { if ( beginning == 0 ) { publish_size(); } return vm::flush_blocking( mapped_span({ view_.subspan( beginning, size ) }), mapping_.underlying_file() ); }
+err::fallible_result<void, error> mem_mapping::flush_blocking( std::size_t const beginning, std::size_t const size )       noexcept { if ( beginning == 0 ) { publish_size(); } return resizable_mapping::flush_blocking( beginning, size ); }
 [[ gnu::pure ]]
 mem_mapping::size_type
 mem_mapping::client_to_storage_size( size_type const sz ) const noexcept
@@ -275,43 +265,19 @@ void * mem_mapping::shrink_to_slow( std::size_t const target_size ) noexcept( ma
     // A file that cannot get shorter keeps its length, as it does while it has
     // users: Windows refuses while any process still maps a view of it. The
     // pages past the storage size stay as slack for a later shrink_to_fit().
-    if constexpr ( mapping::views_downsizeable )
-    {
-        view_.shrink( storage_size );
-        if ( resize_file )
-            set_size( mapping_, new_file_length ).ignore_failure();
-    }
-    else
-    {
-        // The file cannot be made shorter while the view is mapped. The view
-        // can already have the target size when an earlier shrink left the
-        // file long.
-        auto const do_unmap{ resize_file || ( view_.size() != storage_size ) };
-        if ( do_unmap )
-            view_.unmap();
-        if ( resize_file )
-            set_size( mapping_, new_file_length ).ignore_failure();
-        if ( do_unmap )
-            view_ = extendable_mapped_view::map( mapping_, 0, storage_size );
-    }
+    auto const shrunk{ resizable_mapping::shrink( storage_size, resize_file ? new_file_length : keep_object_size )() };
 #if PSI_VM_FILE_USERS
     if ( users_excluded )
         readmit_file_users( mapping_.underlying_file() );
 #endif
+    if ( !shrunk && ( mapped_size() != storage_size ) ) [[ unlikely ]]
+        err::make_and_throw_exception( shrunk.error() ); // the view is gone (never where views are downsizeable)
     return attached_data();
 }
 
 void mem_mapping::shrink_mapped_size_to( std::size_t const target_size ) noexcept( mapping::views_downsizeable )
 {
-    if constexpr ( mapping::views_downsizeable )
-    {
-        view_.shrink( target_size );
-    }
-    else
-    {
-        view_.unmap();
-        view_ = extendable_mapped_view::map( mapping_, 0, target_size );
-    }
+    resizable_mapping::shrink( target_size, keep_object_size ); // throws on failure
 }
 
 
@@ -893,52 +859,6 @@ void mem_mapping::advise_huge_pages( [[ maybe_unused ]] size_type const populate
         (void)::madvise( reinterpret_cast<void *>( first ), last - first, MADV_COLLAPSE );
 #   endif
 #endif
-}
-
-err::result_or_error<void, error>
-mem_mapping::map( file_handle file, std::size_t const mapping_size ) noexcept
-{
-    using ap    = flags::access_privileges;
-    using flags = flags::mapping;
-    mapping_ = create_mapping
-    (
-        std::move( file ),
-        ap::object{ ap::readwrite },
-        ap::child_process::does_not_inherit,
-#   ifdef __linux__
-        // TODO solve in a cleaner/'in a single place' way
-        // https://bugzilla.kernel.org/show_bug.cgi?id=8691 mremap: Wrong behaviour expanding a MAP_SHARED anonymous mapping
-        !file ? flags::share_mode::hidden :
-#   endif
-        flags::share_mode::shared,
-        mapping::supports_zero_sized_mappings
-            ? mapping_size
-            : std::max<std::size_t>( 1, mapping_size )
-    );
-    if ( !mapping_ )
-        return error{};
-
-    if ( mapping_size ) [[ likely ]]
-    {
-        auto view{ extendable_mapped_view::map( mapping_, 0, mapping_size ).as_result_or_error() };
-        if ( !view ) [[ unlikely ]]
-        {
-            // The section is open but nothing was mapped. Leaving it attached
-            // makes destruction publish the live length through the view, and
-            // an empty view is not storage that store can land in.
-            unmap();
-            mapping_ = {};
-            return view.error();
-        }
-        view_ = *std::move( view );
-        BOOST_ASSERT( view_.size() == mapping_size );
-    }
-    else
-    {
-        unmap();
-    }
-
-    return err::success;
 }
 
 //------------------------------------------------------------------------------

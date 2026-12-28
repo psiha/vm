@@ -211,26 +211,35 @@ fallible_result<void> flush_blocking( mapped_span const range, file_handle::cons
 #endif
     if ( auto result{ flush_blocking( range )() }; !result ) [[ unlikely ]]
         return result.error();
-#if defined( __APPLE__ )
-    if ( ::fcntl( source_file.value, F_FULLFSYNC ) == -1 ) [[ unlikely ]]
-        return error{};
-#elif defined( __linux__ )
+#if defined( __linux__ )
     // No extra fdatasync() here: the msync(MS_SYNC) call above already did the
     // equivalent work. The kernel's msync(MS_SYNC) handler (mm/msync.c) calls
     // vfs_fsync_range( file, start, end, /*datasync=*/1 ) - the exact same VFS
     // entry point fdatasync() itself calls. A second fdatasync() would just
     // repeat that traversal for zero additional durability.
 #else
+    // macOS: F_FULLFSYNC (see above).
     // POSIX-compliant fallback for every other *nix (the BSDs, illumos, ...):
     // POSIX only requires msync() to make mmap'd stores visible to processes
     // that read the file directly - it does not require, and isn't verified
     // here to imply (unlike the Linux case above), that fsync()/fdatasync() on
     // the fd alone would already have picked up those pages without it. Keep
     // both calls until/unless a given OS's equivalence is actually confirmed.
-    if ( ::fdatasync( source_file.value ) != 0 ) [[ unlikely ]]
-        return error{};
+    if ( auto result{ flush_blocking( source_file )() }; !result ) [[ unlikely ]]
+        return result.error();
 #endif
     return err::success;
+}
+
+fallible_result<void> flush_blocking( file_handle::const_reference const file ) noexcept
+{
+#ifdef __APPLE__
+    if ( ::fcntl( file.value, F_FULLFSYNC ) != -1 ) [[ likely ]]
+#else
+    if ( ::fdatasync( file.value ) == 0 ) [[ likely ]]
+#endif
+        return err::success;
+    return error{};
 }
 
 //------------------------------------------------------------------------------

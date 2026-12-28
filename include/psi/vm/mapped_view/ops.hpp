@@ -110,6 +110,10 @@ inline bool flush_force_failure = false;
 // proceed" usage (fallible_result's destructor enforces this), not a mistake
 // to warn about.
 fallible_result<void> flush_blocking( mapped_span range, file_handle::const_reference source_file ) noexcept;
+// What was written to the file, and its length, without a view of the bytes: for
+// a file that was made shorter, or empty. (On Windows and the BSDs the stores
+// into a view need the overload with the range.)
+fallible_result<void> flush_blocking( file_handle::const_reference file ) noexcept;
 #ifndef _WIN32
 // No way to perform this on Windows through only the view itself
 // https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-flushviewoffile

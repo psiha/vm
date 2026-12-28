@@ -127,8 +127,9 @@ err::fallible_result<void, error> set_size( handle::      reference, std::uint64
 std::uint64_t                     get_size( handle::const_reference                             ) noexcept;
 
 // (temporary) special overloads to handle anonymous mappings (until a dedicated mapping type sees the light of day)
-err::fallible_result<void, error> set_size( mapping       &, std::size_t desired_size ) noexcept;
-std::size_t                       get_size( mapping const &                           ) noexcept;
+err::fallible_result<void, error>         set_size( mapping       &,                           std::size_t desired_size ) noexcept;
+err::fallible_result<void, error> extend_allocated( mapping       &, std::size_t current_size, std::size_t desired_size ) noexcept; // see the overload for files
+std::size_t                               get_size( mapping const &                                                     ) noexcept;
 
 //------------------------------------------------------------------------------
 } // namespace posix
