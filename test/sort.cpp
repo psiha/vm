@@ -1349,6 +1349,31 @@ TEST( sort_by_key, wide_keys_beside_wide_items_still_sort )
     EXPECT_EQ( items, expected );
 }
 
+// The most ranges that can wait at once. Each of the 8 key digits splits off
+// 255 pairs of items with equal keys, and the rest of the items go on to the
+// next digit under the highest value, which is partitioned first. The last digit
+// leaves 256 pairs: 8 * 255 + 1 ranges, which is also half of the items.
+TEST( sort_by_key, holds_the_largest_number_of_waiting_ranges )
+{
+    std::uint32_t constexpr pairs{ 8 * 255 + 1 };
+    auto const key_of
+    {
+        []( std::uint32_t const item ) noexcept
+        {
+            auto const pair { item / 2 };
+            auto const digit{ std::min( pair / 255, 7U ) };
+            auto const value{ std::uint64_t{ pair - digit * 255 } << ( 56 - 8 * digit ) };
+            auto const above{ ( digit == 0 ) ? std::uint64_t{ 0 } : ( ~std::uint64_t{ 0 } << ( 64 - 8 * digit ) ) };
+            return above | value;
+        }
+    };
+    std::vector<std::uint32_t> expected( pairs * 2 );
+    std::iota( expected.begin(), expected.end(), 0U );
+    std::vector<std::uint32_t> items( expected.rbegin(), expected.rend() );
+    sort_by_key( items.begin(), items.end(), key_of, 64, 12, 2 );
+    EXPECT_EQ( items, expected );
+}
+
 // An element that owns its storage and cannot be copied, with a key that
 // repeats: stable_sort_by_key must move it and keep equal keys in order.
 struct owning_item

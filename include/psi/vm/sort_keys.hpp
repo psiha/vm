@@ -33,7 +33,7 @@
 
 #include "sort.hpp" // PSI_VM_PDQSORT_BRANCHLESS
 #include "sort_key_workers.hpp" // sort_key, key_order, the workers
-#include "containers/small_vector.hpp"
+#include "detail/scratch_buffer.hpp"
 
 #include <psi/build/attributes.hpp>
 #include <psi/build/disable_warnings.hpp>
@@ -141,11 +141,6 @@ namespace key_sort_detail
             perm[ i ] = pairs[ i ].index;
     }
 
-    // The size type of the scratch storage: wide enough for any count of
-    // Index, and never narrower than 32 bits, the inline capacity's.
-    template <typename Index>
-    using scratch_size_t = std::common_type_t<Index, std::uint32_t>;
-
     // Whether a range can hold more keys than an index of type Index counts.
     template <typename Keys, typename Index>
     bool constexpr may_exceed_index{ std::numeric_limits<std::ranges::range_size_t<Keys>>::max() > std::numeric_limits<Index>::max() };
@@ -240,10 +235,10 @@ void argsort_by_key( std::type_identity_t<Index> const n, KeyOf && key_of, std::
     if constexpr ( sizeof( key_t ) <= sizeof( std::uint32_t ) && sizeof( Index ) <= sizeof( std::uint32_t ) )
     {
         using key_uint = key_sort_detail::key_uint_t<key_t>;
-        small_vector<std::uint64_t, 512, key_sort_detail::scratch_size_t<Index>> packed( n, no_init );
+        key_sort_detail::scratch_buffer<std::uint64_t, 512> packed( n );
         for ( Index i{ 0 }; i < n; ++i )
             packed[ i ] = ( std::uint64_t{ static_cast<key_uint>( std::bit_cast<key_uint>( key_t{ key_of( i ) } ) ^ key_sort_detail::order_mask<Order, key_uint> ) } << 32 ) | i;
-        std::ignore = key_sort_detail::sort_uints<Algo>( std::span<std::uint64_t>{ packed }, false );
+        std::ignore = key_sort_detail::sort_uints<Algo>( packed.span(), false );
         for ( Index i{ 0 }; i < n; ++i )
             perm[ i ] = static_cast<Index>( packed[ i ] );
     }
@@ -252,10 +247,10 @@ void argsort_by_key( std::type_identity_t<Index> const n, KeyOf && key_of, std::
         static_assert( Algo == key_sort_algo::pdq, "keys that leave no room for their index are argsorted by pdqsort only" );
         using key_uint = key_sort_detail::key_uint_t<key_t>;
         using pair     = key_sort_detail::key_index<key_uint, Index>;
-        small_vector<pair, 4096 / sizeof( pair ), key_sort_detail::scratch_size_t<Index>> pairs( n, no_init );
+        key_sort_detail::scratch_buffer<pair, 4096 / sizeof( pair )> pairs( n );
         for ( Index i{ 0 }; i < n; ++i )
             pairs[ i ] = { static_cast<key_uint>( std::bit_cast<key_uint>( key_t{ key_of( i ) } ) ^ key_sort_detail::order_mask<Order, key_uint> ), i };
-        key_sort_detail::argsort_pairs<key_uint, Index>( pairs, perm );
+        key_sort_detail::argsort_pairs<key_uint, Index>( pairs.span(), perm );
     }
 }
 
@@ -383,15 +378,15 @@ namespace key_sort_detail
         }
         else
         {
-            small_vector<Index, 4096 / sizeof( Index ), scratch_size_t<Index>> perm( static_cast<Index>( n ), no_init );
+            scratch_buffer<Index, 4096 / sizeof( Index )> perm( n );
             argsort_by_key<Algo, Index>
             (
                 static_cast<Index>( n ),
                 [ & ]( Index const i ) noexcept( std::is_nothrow_invocable_v<KeyOf &, std::iter_reference_t<It>> ) { return key_of( at( i ) ); },
-                std::span{ perm },
+                perm.span(),
                 Order{}
             );
-            permute_in_place( first, std::span{ perm } );
+            permute_in_place( first, perm.span() );
         }
     }
 } // namespace key_sort_detail
@@ -466,21 +461,26 @@ namespace key_sort_detail
 
         // A range of items whose keys agree above their lowest `shift` bits.
         struct range { std::size_t begin, end; unsigned shift; };
-        // A depth-first stack: a partition pops one range and pushes at most
-        // 256, over at most 8 digits - a couple of thousand entries at most.
-        small_vector<range, 64> pending;
-        pending.push_back( range{ 0, n, key_bits } );
-        small_vector<std::uint64_t, 512> keys; // at most bucket_limit
-        while ( !pending.empty() )
+        // Whether a range is gathered and sorted now, or partitioned first.
+        auto const is_gathered{ [ = ]( std::size_t const count, unsigned const shift ) noexcept { return ( count <= bucket_limit ) && ( shift + item_bits <= 64 ); } };
+        // A depth-first stack. A partition pops one range and pushes at most 256,
+        // over at most 8 digits. The ranges on the stack are disjoint and hold two
+        // items or more, so there are never more than n / 2 of them.
+        constexpr std::size_t most_pending{ 8 * 255 + 1 };
+        scratch_buffer<range, 64> pending{ is_gathered( n, key_bits ) ? 1 : std::min( n / 2, most_pending ) };
+        std::size_t pending_count{ 0 };
+        // The keys of one gathered range, made once: such a range holds at most
+        // bucket_limit of the n items.
+        scratch_buffer<std::uint64_t, 512> keys{ std::min<std::size_t>( n, bucket_limit ) };
+        pending[ pending_count++ ] = range{ 0, n, key_bits };
+        while ( pending_count != 0 )
         {
-            auto const [ begin, end, shift ]{ pending.back() };
-            pending.pop_back();
+            auto const [ begin, end, shift ]{ pending[ --pending_count ] };
             auto const count{ end - begin };
-            if ( ( count <= bucket_limit ) && ( shift + item_bits <= 64 ) )
+            if ( is_gathered( count, shift ) )
             {
                 auto const key_mask{ low_bits( shift ) };
                 auto const size    { static_cast<std::uint32_t>( count ) }; // count <= bucket_limit
-                keys.resize( size, no_init );
                 // Consecutive items go through an advancing iterator: indexing
                 // may cost a division (in a container of nodes or chunks).
                 auto source{ first + static_cast<diff_t>( begin ) };
@@ -494,7 +494,7 @@ namespace key_sort_detail
                     auto const high{ ( item_bits < 64 ) ? ( ( key( item ) & key_mask ) << item_bits ) : std::uint64_t{ 0 } };
                     keys[ k ] = high | static_cast<std::uint64_t>( item );
                 }
-                sort_bucket( std::span<std::uint64_t>{ keys } );
+                sort_bucket( keys.span().first( size ) );
                 for ( std::uint32_t k{ 0 }; k < size; ++k, ++target )
                     *target = static_cast<item_t>( keys[ k ] & item_mask );
                 continue;
@@ -532,7 +532,7 @@ namespace key_sort_detail
             for ( std::uint32_t d{ 0 }; d < digits; ++d )
             {
                 if ( starts[ d + 1 ] - starts[ d ] > 1 )
-                    pending.push_back( range{ begin + starts[ d ], begin + starts[ d + 1 ], below } );
+                    pending[ pending_count++ ] = range{ begin + starts[ d ], begin + starts[ d + 1 ], below };
             }
         }
     }
@@ -559,11 +559,13 @@ inline constexpr std::uint32_t sort_by_key_bucket_limit{ std::uint32_t{ 1 } << 2
 ///    keys, most significant first (American flag sort), and each part is
 ///    then sorted the same way; so is a range whose keys and items do not fit
 ///    together yet.
-/// The scratch storage holds at most bucket_limit keys (a 32-bit count: a
-/// bucket of 2^32 keys would take 32 GiB), its first 4 KiB on the stack. key_of is called a few times per item and pass, so it should be
-/// cheap. Unlike argsort_by_key, which sorts the indices 0..n-1 and gathers a
-/// key for every one of them, this sorts any range of items and never more
-/// than a bucket at a time.
+/// The scratch storage for the keys is made once per call, for the smaller of n
+/// and bucket_limit keys (a 32-bit count: a bucket of 2^32 keys would take
+/// 32 GiB): on the stack if that is at most 4 KiB, else on the heap. key_of is
+/// called a few times per item and pass, so it should be cheap. Unlike
+/// argsort_by_key, which sorts the indices 0..n-1 and gathers a key for every
+/// one of them, this sorts any range of items and never more than a bucket at a
+/// time.
 template <key_sort_algo Algo = key_sort_algo::pdq, std::random_access_iterator It, typename KeyOf>
 requires( std::unsigned_integral<std::iter_value_t<It>> && std::unsigned_integral<std::remove_cvref_t<std::invoke_result_t<KeyOf &, std::iter_value_t<It>>>> )
 void sort_by_key( It const first, It const last, KeyOf && key_of, unsigned const key_bits, unsigned const item_bits, std::uint32_t const bucket_limit = sort_by_key_bucket_limit )
