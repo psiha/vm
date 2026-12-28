@@ -149,6 +149,24 @@ PSI_target_fix_debug_symbols_for_osx_lto( vm_unit_tests )
 
 add_test( "vm_unit_tests" vm_unit_tests )
 
+# A test that needs a program of its own, because it replaces functions of the
+# whole program. It is built with vm_unit_tests.
+function( vm_add_test_program name source )
+    add_executable( ${name} EXCLUDE_FROM_ALL "${CMAKE_CURRENT_SOURCE_DIR}/${source}" )
+    target_link_libraries( ${name} PRIVATE GTest::gtest_main psi::vm )
+    if ( NOT MSVC OR CLANG_CL )
+        target_precompile_headers( ${name} REUSE_FROM psi_vm )
+    endif()
+    set_target_properties( ${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test" )
+    PSI_target_fix_debug_symbols_for_osx_lto( ${name} )
+    add_dependencies( vm_unit_tests ${name} )
+    add_test( ${name} ${name} )
+endfunction()
+
+if ( NOT WIN32 ) # the CRT of Windows has a realloc for aligned blocks
+    vm_add_test_program( vm_aligned_memory_runs_out aligned_memory_runs_out.cpp )
+endif()
+
 # The lifetime annotations of attributed_span, sorted_range and sorted_view: a
 # compile, not a test to run - clang's -verify fails it when a line that
 # dangles does not draw the warning it is annotated with, or any other line
