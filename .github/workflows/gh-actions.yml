@@ -112,3 +112,15 @@ jobs:
       run: >
         cd ${{ steps.strings.outputs.build-output-dir }}/test &&
         ctest --progress --extra-verbose --output-on-failure --build-config ${{ matrix.build_type }}
+
+    # psi::vm_sorting and psi::vm_containers, each without the rest of the library.
+    # PSI_VM_FILE_USERS concerns neither, so the jobs that set it skip this.
+    # On macOS the step passes /usr/bin/git: the full configure forces it
+    # (CMakeLists.txt), a containers only configure does not.
+    - name: Separate targets
+      if: ${{ !matrix.config.options }}
+      shell: bash
+      run: |
+        cmake -S test/separate_targets -B build-separate ${{ matrix.config.gen }} -DCMAKE_CXX_COMPILER=${{ matrix.config.cxx }} -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} ${{ startsWith( matrix.config.name, 'Apple-Clang' ) && '-DGIT_EXECUTABLE=/usr/bin/git' || '' }}
+        cmake --build build-separate --config ${{ matrix.build_type }} -j
+        ctest --test-dir build-separate --build-config ${{ matrix.build_type }} --output-on-failure --no-tests=error
