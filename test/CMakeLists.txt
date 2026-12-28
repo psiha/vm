@@ -74,6 +74,7 @@ set( vm_test_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/inplace_merge.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/lookup_threshold.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/mmap_threshold.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ordered_assign.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/page_size.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/populate.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/reserving_mapped_view.cpp"

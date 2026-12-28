@@ -69,6 +69,33 @@ The container system is built on a single **`vector<Storage, Growth>`** class te
 | `small_vector<T, N>` | `= vector<sbo_hybrid<T, N>>` | Inline (stack) buffer with heap spill. Three layout modes: *embedded* (default, sz_ packed inside union), *compact* (MSB tag), *compact_lsb* (LSB tag, optimal LE addressing). Layout auto-selected or explicitly configured via `sbo_options` |
 | `strided_vector<T, MaxStride>` | — | Vector of runtime-fixed-extent entries: each entry is `stride` consecutive `T`s in a flat contiguous buffer, exposed via a deep-copy proxy reference. `MaxStride` (default 64) bounds the stride at compile time, from which the stride integer type and value_type storage are derived automatically. Supports `std::sort`, `std::reverse`, `std::rotate`, and other permuting algorithms via `iter_swap` / `iter_move` customization points |
 
+### Filling a value once, under readers
+
+One thread can fill a `box` while other threads check it, without a lock or a separate flag. Its pointer is the flag: null means not filled.
+
+| Type | Check | Fill |
+|------|-------|------|
+| `box<T>` | `!b.empty( std::memory_order_acquire )` | `b.publish( std::move( source ) )` |
+
+```cpp
+table const & get() const
+{
+    if ( table_.empty( std::memory_order_acquire ) )
+    {
+        std::lock_guard const lock{ mutex_ }; // one builder at a time
+        if ( table_.empty( std::memory_order_relaxed ) )
+            table_.publish( box<table>{ build() } );
+    }
+    return *table_; // plain reads
+}
+```
+
+- After a check with `std::memory_order_acquire` that finds the value, everything in it can be read with plain accesses. With `std::memory_order_relaxed` the check only answers the question. After a check that finds nothing, nothing else may be read.
+- `publish( source )` is `assign( source, std::memory_order_release )`. For `seq_cst` use `assign` with that order.
+- The check takes `relaxed`, `acquire` or `seq_cst`, and `assign` takes `release` or `seq_cst`. Anything else is a programming error, which is asserted.
+- Only an empty target can be filled. That is a precondition: it is asserted, and without assertions breaking it is undefined behaviour. While there are readers a filled value may not be changed, replaced, moved from or destroyed: no memory order says when the last reader is done with the old one.
+- What the value contains does not become thread safe.
+
 ### Allocators
 
 All heap-based storage uses allocators derived from the `allocator_base<Derived, T, sz_t>` CRTP base, which provides the [N2045](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2006/n2045.html) "Version 2" allocator interface (`allocation_command`, `allocate_at_least`, single-node allocation, and generic resize dispatch).
@@ -251,6 +278,7 @@ include/psi/vm/
 │   │   ├── fixed.hpp       fixed_storage (inline, compile-time capacity)
 │   │   └── sbo_hybrid.hpp  sbo_hybrid (inline buffer + heap spill, 3 layout modes)
 │   ├── fwd.hpp             Declarations of vector, thin_vector and box
+│   ├── ordered_pointer.hpp Load and store of an owner's pointer with a memory order
 │   ├── box.hpp             box<T> (one value on the heap, copied with its owner)
 │   ├── vector.hpp          vector<Storage, Growth> unified template
 │   ├── heap_vector.hpp     heap_vector<T> type alias (= vector<heap_storage<T>>)
