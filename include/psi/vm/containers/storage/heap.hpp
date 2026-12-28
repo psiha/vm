@@ -161,7 +161,7 @@ namespace detail
     //! large. They are cold because a caller reaches them only past its
     //! capacity check. They are preserve_most, like their callers, so that a
     //! caller does not save registers around them: only these shared copies
-    //! do.
+    //! do. grow() is the exception (see there).
     //!
     //! `alignment` is what the allocator is asked for: callers pass
     //! small_block_alignment for every smaller alignment, because every block
@@ -178,7 +178,8 @@ namespace detail
         // Allocates a fresh block of new_bytes when there is no old_block,
         // otherwise resizes old_block (of old_bytes) by copying it bit by bit,
         // which is only valid for trivially relocatable elements.
-        [[ nodiscard, gnu::cold, clang::preserve_most ]]
+        // Forced inline: Clang and GCC then need fewer instructions to grow small vectors.
+        [[ nodiscard, gnu::always_inline ]]
         static block grow( Shell & shell, pointer const old_block, size_type const old_bytes, size_type const new_bytes )
         {
             auto const address{ old_block
