@@ -1737,10 +1737,10 @@ namespace
 // does on a shrink: moves the block (as the first one here always does),
 // shrinks it in place, or keeps it (mi_expand) - then the elements are moved
 // into a smaller block.
-template <typename Allocator>
+template <typename Vector>
 void shrink_keeps_a_self_pointing_type_valid()
 {
-    vector<heap_storage<address_tracker, std::size_t, Allocator>> v;
+    Vector v;
     for ( int i{ 0 }; i < 1000; ++i )
         v.emplace_back( i );
     v.resize( 10 );
@@ -1759,14 +1759,18 @@ void shrink_keeps_a_self_pointing_type_valid()
         ASSERT_TRUE( v[ i ].valid() && ( v[ i ].value == static_cast<int>( i ) ) );
     v.clear();
     v.shrink_to_fit();
-    EXPECT_EQ( v.capacity(), 0U );
+    EXPECT_EQ( v.capacity(), Vector{}.capacity() );
 }
-TEST( heap_vector_nontrivial, shrink_moves_not_memcpy_moving_allocator ) { shrink_keeps_a_self_pointing_type_valid<moving_shrink_allocator<address_tracker>>(); }
-TEST( heap_vector_nontrivial, shrink_moves_not_memcpy_crt              ) { shrink_keeps_a_self_pointing_type_valid<crt_allocator<address_tracker>>(); }
+template <typename Allocator> using shrinking_heap_vector  = vector<heap_storage<address_tracker, std::size_t, Allocator>>;
+template <typename Allocator> using shrinking_small_vector = small_vector<address_tracker, 4, std::size_t, sbo_options{}, Allocator>;
+TEST( heap_vector_nontrivial, shrink_moves_not_memcpy_moving_allocator ) { shrink_keeps_a_self_pointing_type_valid<shrinking_heap_vector<moving_shrink_allocator<address_tracker>>>(); }
+TEST( heap_vector_nontrivial, shrink_moves_not_memcpy_crt              ) { shrink_keeps_a_self_pointing_type_valid<shrinking_heap_vector<crt_allocator<address_tracker>>>(); }
 #if PSI_VM_HAS_MIMALLOC
-TEST( heap_vector_nontrivial, shrink_moves_not_memcpy_mimalloc         ) { shrink_keeps_a_self_pointing_type_valid<mimalloc_allocator<address_tracker>>(); }
+TEST( heap_vector_nontrivial, shrink_moves_not_memcpy_mimalloc         ) { shrink_keeps_a_self_pointing_type_valid<shrinking_heap_vector<mimalloc_allocator<address_tracker>>>(); }
 #endif
-TEST( heap_vector_nontrivial, shrink_moves_not_memcpy_default          ) { shrink_keeps_a_self_pointing_type_valid<void>(); }
+TEST( heap_vector_nontrivial, shrink_moves_not_memcpy_default          ) { shrink_keeps_a_self_pointing_type_valid<shrinking_heap_vector<void>>(); }
+TEST( small_vector_nontrivial, shrink_moves_not_memcpy_moving_allocator ) { shrink_keeps_a_self_pointing_type_valid<shrinking_small_vector<moving_shrink_allocator<address_tracker>>>(); }
+TEST( small_vector_nontrivial, shrink_moves_not_memcpy_default          ) { shrink_keeps_a_self_pointing_type_valid<shrinking_small_vector<void>>(); }
 
 // An argument can be an element of the vector itself, or a part of one, whatever
 // that call does to the block and to the elements behind the position.

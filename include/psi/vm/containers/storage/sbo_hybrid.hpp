@@ -14,6 +14,9 @@
 ///
 /// All layouts are trivially relocatable when T is (just memcpy the object).
 ///
+/// The Allocator (void: crt_allocator) counts elements in sz_t and has no state:
+/// the object has no room for it.
+///
 /// Copyright (c) Domagoj Saric.
 ///
 /// Use, modification and distribution is subject to the
@@ -32,6 +35,7 @@
 #include <psi/vm/containers/is_trivially_moveable.hpp>
 #include <psi/vm/containers/trivially_destructible_after_move.hpp>
 #include <psi/vm/containers/noninitialized_array.hpp>
+#include <psi/vm/containers/storage/heap.hpp> // heap_block_ops
 
 #include <psi/build/attributes.hpp>
 
@@ -98,7 +102,7 @@ consteval sbo_layout resolve_layout( sbo_layout const l ) noexcept
 /// Uses C++23 deducing this (P0847) to access layout-specific policy primitives
 /// from the final sbo_hybrid<> specialization without an extra template
 /// parameter.  Call sites in derived specializations declare:
-///   friend sbo_mixin<T, N, sz_t, options>;
+///   friend sbo_mixin<T, N, sz_t, options, Allocator>;
 ///
 /// Required primitives from the derived class (all private, via friend):
 ///   bool is_heap()                                const noexcept
@@ -118,7 +122,7 @@ consteval sbo_layout resolve_layout( sbo_layout const l ) noexcept
 ///   sz_t size() const noexcept   (layout-specific bit manipulation)
 ////////////////////////////////////////////////////////////////////////////////
 
-template <typename T, std::uint32_t N, typename sz_t, sbo_options options>
+template <typename T, std::uint32_t N, typename sz_t, sbo_options options, typename Allocator>
 class sbo_mixin
 {
     static_assert( N > 0, "Use heap_storage for N=0" );
@@ -131,10 +135,16 @@ public:
 
     using size_type      = sz_t;
     using value_type     = T;
-    using allocator_type = crt_allocator<T, sz_t>;
+    using allocator_type = std::conditional_t<std::is_void_v<Allocator>, crt_allocator<T, sz_t>, Allocator>;
 
 private:
     using al = allocator_type;
+
+    static_assert( std::is_same_v<typename al::value_type, T> && std::is_same_v<typename al::size_type, sz_t>, "the allocator has to count elements, in sz_t" );
+    static_assert( std::is_empty_v<al>, "the allocator cannot have state" );
+
+    // (never less than what every block has, see heap_block_ops)
+    using block_ops = detail::heap_block_ops<al, std::max( alignment, detail::small_block_alignment ), false>;
 
 public:
     [[ nodiscard, gnu::pure ]] sz_t capacity( this auto const & self ) noexcept { return self.is_heap() ? self.heap_cap_ref () : sz_t{ N }; }
@@ -179,7 +189,7 @@ public:
         auto constexpr ceiling{ size_ceiling<decltype( self )>() };
         if ( initial_size > ceiling ) [[ unlikely ]]
             detail::throw_length_error();
-        auto const p{ al::template allocate<alignment>( initial_size ) };
+        auto const p{ al{}.template allocate<alignment>( initial_size ) };
         self.set_heap_state( p, initial_size, initial_size );
         return p;
     }
@@ -206,9 +216,15 @@ public:
         BOOST_ASSUME( target_size <= self.size() );
         if ( self.is_heap() )
         {
-            self.heap_data_ref() = al::template shrink_to<alignment>( self.heap_data_ref(), self.size(), target_size );
-            self.heap_cap_ref()  = target_size;
-            BOOST_ASSUME( self.heap_data_ref() || !target_size );
+            if ( !target_size )
+            {
+                self.storage_free();
+                return self.data();
+            }
+            al         allocator;
+            auto const block{ block_ops::template shrink_elements<T>( allocator, self.heap_data_ref(), self.heap_cap_ref(), target_size, target_size ) };
+            self.heap_data_ref() = block.address;
+            self.heap_cap_ref()  = block.usable;
         }
         self.set_size_preserving_flag( target_size );
         return self.data();
@@ -225,7 +241,7 @@ public:
 
 #ifdef _MSC_VER
     bool storage_try_expand_capacity( this auto & self, size_type const target_capacity ) noexcept
-    requires( alignment <= detail::guaranteed_alignment )
+    requires( has_try_expand<al> && ( !al::in_place_ops_require_default_alignment || ( alignment <= detail::guaranteed_alignment ) ) )
     {
         if ( !self.is_heap() )
             return false;
@@ -249,7 +265,7 @@ public:
     void storage_free( this auto & self ) noexcept
     {
         if ( self.is_heap() )
-            al::template deallocate<alignment>( self.heap_data_ref(), self.heap_cap_ref() );
+            al{}.template deallocate<alignment>( self.heap_data_ref(), self.heap_cap_ref() );
         self.set_inline_size( 0 );
     }
 
@@ -268,36 +284,23 @@ private:
         auto constexpr ceiling{ size_ceiling<decltype( self )>() };
         BOOST_ASSUME( new_capacity > self.capacity() );
         BOOST_ASSUME( new_capacity <= ceiling );
+        al allocator;
         if ( self.is_heap() )
         {
-            if constexpr ( is_trivially_moveable<T> )
-            {
-                self.heap_data_ref() = al::template grow_to<alignment>( self.heap_data_ref(), self.heap_cap_ref(), new_capacity );
-            }
-            else
-            {
-                // realloc is unsafe for non-trivially-moveable T: allocate+move+destroy+free
-                auto * const old_ptr{ self.heap_data_ref() };
-                auto   const old_cap{ self.heap_cap_ref()  };
-                auto   const sz     { self.size()          };
-                auto * const p      { al::template allocate<alignment>( new_capacity ) };
-                std::uninitialized_move_n( old_ptr, sz, p );
-                if constexpr ( !trivially_destructible_after_move_assignment<T> )
-                    std::destroy_n( old_ptr, sz );
-                al::template deallocate<alignment>( old_ptr, old_cap );
-                self.heap_data_ref() = p;
-            }
-            self.heap_cap_ref() = new_capacity;
+            self.heap_data_ref() = block_ops::template grow_elements<T>( allocator, self.heap_data_ref(), self.heap_cap_ref(), new_capacity, self.size() ).address;
+            self.heap_cap_ref()  = new_capacity;
         }
         else
         {
             auto const sz{ self.size() };
-            auto const p { al::template allocate<alignment>( new_capacity ) };
+            auto const p { allocator.template allocate<alignment>( new_capacity ) };
             if constexpr ( is_trivially_moveable<T> )
                 std::memcpy( static_cast<void *>( p ), self.buffer_data(), sz * sizeof( T ) );
             else
             {
+                detail::block_guard<al, alignment> guard{ allocator, p, new_capacity };
                 std::uninitialized_move_n( self.buffer_data(), sz, p );
+                guard.release();
                 if constexpr ( !trivially_destructible_after_move_assignment<T> )
                     std::destroy_n( self.buffer_data(), sz );
             }
@@ -322,7 +325,7 @@ private:
 // can safely memcpy or realloc the storage object itself.
 ////////////////////////////////////////////////////////////////////////////////
 
-template <typename T, std::uint32_t N, typename sz_t = std::uint32_t, sbo_options options = {}>
+template <typename T, std::uint32_t N, typename sz_t = std::uint32_t, sbo_options options = {}, typename Allocator = void>
 class sbo_hybrid; // forward
 
 
@@ -330,13 +333,13 @@ class sbo_hybrid; // forward
 // Layout A: Compact (separate size_ after union, MSB = heap flag)
 ////////////////////////////////////////////////////////////////////////////////
 
-template <typename T, std::uint32_t N, typename sz_t, sbo_options options>
+template <typename T, std::uint32_t N, typename sz_t, sbo_options options, typename Allocator>
 requires( resolve_layout<T, sz_t>( options.layout ) == sbo_layout::compact )
-class sbo_hybrid<T, N, sz_t, options>
+class sbo_hybrid<T, N, sz_t, options, Allocator>
     :
-    public sbo_mixin<T, N, sz_t, options>
+    public sbo_mixin<T, N, sz_t, options, Allocator>
 {
-    using mixin = sbo_mixin<T, N, sz_t, options>;
+    using mixin = sbo_mixin<T, N, sz_t, options, Allocator>;
     friend mixin;
 
     static sz_t constexpr heap_flag   { sz_t{ 1 } << ( sizeof( sz_t ) * CHAR_BIT - 1 ) };
@@ -472,13 +475,13 @@ private:
 // size() = size_ >> 1, is_heap() = size_ & 1.
 ////////////////////////////////////////////////////////////////////////////////
 
-template <typename T, std::uint32_t N, typename sz_t, sbo_options options>
+template <typename T, std::uint32_t N, typename sz_t, sbo_options options, typename Allocator>
 requires( resolve_layout<T, sz_t>( options.layout ) == sbo_layout::compact_lsb )
-class sbo_hybrid<T, N, sz_t, options>
+class sbo_hybrid<T, N, sz_t, options, Allocator>
     :
-    public sbo_mixin<T, N, sz_t, options>
+    public sbo_mixin<T, N, sz_t, options, Allocator>
 {
-    using mixin = sbo_mixin<T, N, sz_t, options>;
+    using mixin = sbo_mixin<T, N, sz_t, options, Allocator>;
     friend mixin;
 
     static sz_t constexpr max_size_val{ std::numeric_limits<sz_t>::max() >> 1 };
@@ -628,13 +631,13 @@ namespace detail
 // bytes that buys go to the inline buffer. No external size_ field.
 ////////////////////////////////////////////////////////////////////////////////
 
-template <typename T, std::uint32_t N, typename sz_t, sbo_options options>
+template <typename T, std::uint32_t N, typename sz_t, sbo_options options, typename Allocator>
 requires( resolve_layout<T, sz_t>( options.layout ) == sbo_layout::embedded )
-class sbo_hybrid<T, N, sz_t, options>
+class sbo_hybrid<T, N, sz_t, options, Allocator>
     :
-    public sbo_mixin<T, N, sz_t, options>
+    public sbo_mixin<T, N, sz_t, options, Allocator>
 {
-    using mixin = sbo_mixin<T, N, sz_t, options>;
+    using mixin = sbo_mixin<T, N, sz_t, options, Allocator>;
     friend mixin;
 
     static sz_t constexpr max_size_val{ std::numeric_limits<sz_t>::max() >> 1 };
@@ -857,8 +860,8 @@ private:
 // is_trivially_moveable: all union-based layouts memcpy-safe when T is.
 ////////////////////////////////////////////////////////////////////////////////
 
-template <typename T, std::uint32_t N, typename sz_t, sbo_options opts>
-bool constexpr is_trivially_moveable<sbo_hybrid<T, N, sz_t, opts>>{ is_trivially_moveable<T> };
+template <typename T, std::uint32_t N, typename sz_t, sbo_options opts, typename Allocator>
+bool constexpr is_trivially_moveable<sbo_hybrid<T, N, sz_t, opts, Allocator>>{ is_trivially_moveable<T> };
 
 //------------------------------------------------------------------------------
 } // namespace psi::vm

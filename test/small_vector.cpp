@@ -1,6 +1,7 @@
 // Small-vector-specific tests: inline storage, transitions, type erasure, etc.
 #include <psi/vm/containers/small_vector.hpp>
 
+#include <psi/vm/allocators/crt.hpp>
 #include <psi/vm/containers/heap_vector.hpp>
 
 #include <gtest/gtest.h>
@@ -25,6 +26,78 @@ template <typename T, std::uint32_t N>
 using lsb_small_vector = small_vector<T, N, std::size_t, lsb_opts>;
 template <typename T, std::uint32_t N>
 using emb_small_vector  = small_vector<T, N, std::size_t, emb_opts>;
+
+////////////////////////////////////////////////////////////////////////////////
+// The allocator parameter
+////////////////////////////////////////////////////////////////////////////////
+
+namespace
+{
+    // Counts the blocks that are allocated and not freed yet.
+    template <typename T>
+    struct counting_allocator : crt_allocator<T, std::uint32_t>
+    {
+        using base = crt_allocator<T, std::uint32_t>;
+        [[ maybe_unused ]] static inline int blocks{ 0 };
+
+        template <std::uint8_t alignment>
+        [[ nodiscard ]] static T * allocate( std::uint32_t const count )
+        {
+            auto * const block{ base::template allocate<alignment>( count ) };
+            ++blocks;
+            return block;
+        }
+        template <std::uint8_t alignment>
+        static void deallocate( T * const block, std::uint32_t const count ) noexcept
+        {
+            base::template deallocate<alignment>( block, count );
+            --blocks;
+        }
+    };
+
+    struct throws_when_moved
+    {
+        static constexpr bool is_trivially_moveable{ false };
+
+        throws_when_moved() = default;
+        throws_when_moved( throws_when_moved const & ) = default;
+        throws_when_moved( throws_when_moved && ) { if ( armed ) throw std::runtime_error{ "moved" }; }
+        throws_when_moved & operator=( throws_when_moved const & ) = default;
+
+        static inline bool armed{ false };
+        int value{ 0 };
+    };
+} // anonymous namespace
+
+TEST( small_vector_allocator, supplies_the_heap_blocks )
+{
+    {
+        small_vector<int, 4, std::uint32_t, sbo_options{}, counting_allocator<int>> v;
+        v.resize( 4 );
+        EXPECT_EQ( counting_allocator<int>::blocks, 0 );
+        v.push_back( 5 );
+        EXPECT_EQ( counting_allocator<int>::blocks, 1 );
+        v.clear();
+        v.shrink_to_fit();
+        EXPECT_EQ( counting_allocator<int>::blocks, 0 );
+        EXPECT_EQ( v.capacity(), 4U );
+        v.resize( 100 );
+        EXPECT_EQ( counting_allocator<int>::blocks, 1 );
+    }
+    EXPECT_EQ( counting_allocator<int>::blocks, 0 );
+}
+
+TEST( small_vector_allocator, a_move_that_throws_releases_the_new_block )
+{
+    using allocator_t = counting_allocator<throws_when_moved>;
+    small_vector<throws_when_moved, 2, std::uint32_t, sbo_options{}, allocator_t> v;
+    v.resize( 2 );
+    throws_when_moved::armed = true;
+    EXPECT_THROW( v.reserve( 100 ), std::runtime_error );
+    throws_when_moved::armed = false;
+    EXPECT_EQ( allocator_t::blocks, 0 );
+    EXPECT_EQ( v.size()           , 2U );
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 // Compact layout tests (MSB flag -- must use explicit compact opts, not default)
