@@ -341,11 +341,11 @@ private:
     }
 
 public:
-    constexpr heap_storage() noexcept : shell_t{}, p_array_{ nullptr }, size_{ 0 }, capacity_{ 0 } {}
+    constexpr heap_storage() noexcept : shell_t{}, p_array_{ nullptr }, size_{ 0 }, capacity_{} {}
 
     // Construct with an explicit allocator (for stateful allocators).
     constexpr explicit heap_storage( allocator_type alloc_init ) noexcept requires ( !std::is_void_v<Allocator> )
-        : shell_t{ std::move( alloc_init ) }, p_array_{ nullptr }, size_{ 0 }, capacity_{ 0 } {}
+        : shell_t{ std::move( alloc_init ) }, p_array_{ nullptr }, size_{ 0 }, capacity_{} {}
 
     constexpr ~heap_storage() noexcept
     {
@@ -401,7 +401,7 @@ public:
 
     void reserve( size_type const new_capacity )
     {
-        auto const current_cap{ options.cache_capacity ? capacity() : size() };
+        auto const current_cap{ capacity() };
         if ( new_capacity > current_cap ) {
             do_grow( new_capacity, current_cap );
         }
@@ -819,6 +819,8 @@ private:
             capacity_ = {};
     }
 
+    struct not_cached {};
+
     T * __restrict p_array_;
     size_type      size_;
 #ifdef _MSC_VER
@@ -826,7 +828,7 @@ private:
 #else
     [[ no_unique_address ]]
 #endif
-    std::conditional_t<options.cache_capacity, sz_t, decltype( std::ignore )> capacity_;
+    std::conditional_t<options.cache_capacity, sz_t, not_cached> capacity_;
 }; // class heap_storage
 
 // heap_storage is trivially moveable when the EBO shell allocator is.

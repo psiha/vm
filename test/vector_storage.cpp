@@ -87,6 +87,16 @@ TEST( vector_storage, heap_storage_grow )
         EXPECT_EQ( vec[ i ], i );
 }
 
+TEST( vector_storage, reserve_without_a_cached_capacity )
+{
+    vector<heap_storage<int, std::size_t, void, heap_options{ .cache_capacity = false }>> vec;
+    vec.append_range({ 1, 2, 3 });
+    vec.reserve( vec.capacity() );
+    vec.reserve( 1000 );
+    EXPECT_GE( vec.capacity(), 1000U );
+    EXPECT_EQ( vec, ( std::vector<int>{ 1, 2, 3 } ) );
+}
+
 TEST( vector_storage, heap_storage_append_range )
 {
     using storage = heap_storage<double>;
