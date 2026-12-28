@@ -36,6 +36,7 @@
 #include <psi/build/attributes.hpp>
 
 #include <boost/assert.hpp>
+#include <boost/config_ex.hpp> // BOOST_ASSUME
 
 #include <algorithm> // std::max
 #include <cstddef>

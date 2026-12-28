@@ -4,8 +4,8 @@
 /// --------------
 ///
 /// Storage backend for heap-allocated vectors. Parameterized by allocator type.
-/// When Allocator is void (default), uses mimalloc_allocator (if available) or
-/// crt_allocator, with the correct alignment from options.
+/// When Allocator is void (default), uses default_allocator, with the correct
+/// alignment from options.
 ///
 /// The allocator is stored via EBO (private inheritance from allocator_type).
 /// Stateless allocators (all-static methods, empty type) add zero overhead.
@@ -24,10 +24,8 @@
 //------------------------------------------------------------------------------
 #pragma once
 
-#include <psi/vm/allocators/crt.hpp>
-#if PSI_VM_HAS_MIMALLOC
-#   include <psi/vm/allocators/mimalloc.hpp>
-#endif
+#include <psi/vm/align.hpp>
+#include <psi/vm/allocators/default_allocator.hpp>
 #include <psi/vm/containers/complete.hpp>
 #include <psi/vm/containers/growth_policy.hpp>
 #include <psi/vm/containers/is_trivially_moveable.hpp>
@@ -84,14 +82,6 @@ struct heap_options
 
 namespace detail
 {
-#if PSI_VM_HAS_MIMALLOC
-    template <typename sz_t>
-    using heap_shell_allocator = mimalloc_allocator<std::byte, sz_t>;
-#else
-    template <typename sz_t>
-    using heap_shell_allocator = crt_allocator<std::byte, sz_t>;
-#endif
-
     // Byte-oriented backing allocator for the default (Allocator=void) heap_storage
     // path.  heap_storage owns a typed T* but allocates through std::byte so
     // the storage class can instantiate while T is still incomplete (recursive
@@ -138,7 +128,7 @@ namespace detail
             return std::is_same_v<typename Allocator::value_type, std::byte>;
     }() };
     template <typename Allocator, typename sz_t>
-    using heap_shell_t = std::conditional_t<std::is_void_v<Allocator>, heap_shell_allocator<sz_t>, Allocator>;
+    using heap_shell_t = std::conditional_t<std::is_void_v<Allocator>, default_allocator<std::byte, sz_t>, Allocator>;
 
     //! A block just obtained from a byte counting allocator, with how many
     //! bytes of it can be used (the allocator's own count, which can exceed

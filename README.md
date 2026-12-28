@@ -234,6 +234,7 @@ Some headers need a library that this configure does not provide. The project ha
 include/psi/vm/
 ├── allocators/             Allocator backends
 │   ├── allocator_base.hpp  N2045 V2 CRTP base (allocation_command, allocate_at_least, resize)
+│   ├── default_allocator.hpp default_allocator (what the containers use unless told otherwise)
 │   ├── crt.hpp             CRT malloc/realloc allocator
 │   ├── mimalloc.hpp        Microsoft mimalloc allocator
 │   ├── mi_scoped_heap.hpp  Scoped-heap allocator (pooled allocation with bulk free)
