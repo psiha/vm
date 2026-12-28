@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #endif // OS
 
+#include <psi/vm/page_size.hpp>
 #include <psi/vm/populate.hpp>
 #include <psi/vm/span.hpp>
 
@@ -47,10 +48,6 @@ enum class allocation_type : std::uint32_t
 
 enum class reallocation_type : std::uint32_t { fixed = false, moveable };
 
-inline std::uint16_t constexpr page_size          {  4 * 1024 };
-inline std::uint16_t constexpr commit_granularity {  4 * 1024 };
-inline std::uint32_t constexpr reserve_granularity{ 64 * 1024 };
-
 #else // POSIX /////////////////////////////////////////////////////////////////
 
 enum class allocation_type : int
@@ -70,19 +67,9 @@ enum class reallocation_type
 #endif
 };
 
-#if ( defined( __APPLE__ ) && defined( __aarch64__ ) )
-// https://bugzilla.redhat.com/show_bug.cgi?id=2001569
-inline std::uint16_t constexpr page_size{ 16 * 1024 };
-#else
-// TODO AArch64 https://www.kernel.org/doc/html/next/arm64/memory.html
-inline std::uint16_t constexpr page_size{ 4 * 1024 };
-#endif
 #if defined( PAGE_SIZE ) && !defined( __APPLE__ ) // not a constant under OSX
 static_assert( page_size == PAGE_SIZE );
 #endif
-
-inline std::uint16_t constexpr  commit_granularity{ page_size };
-inline std::uint16_t constexpr reserve_granularity{ page_size };
 
 #endif // platform /////////////////////////////////////////////////////////////
 

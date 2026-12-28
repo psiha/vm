@@ -262,6 +262,7 @@ include/psi/vm/
 ├── handles/                Cross-platform OS handle abstractions
 ├── flags/                  Access, protection, construction policy flags
 ├── allocation.hpp          Reserve/commit allocation
+├── page_size.hpp           Page size and allocation granularity constants (no OS headers)
 ├── align.hpp               Alignment utilities
 ├── protection.hpp          Memory protection flags
 └── span.hpp                Strongly-typed memory spans
