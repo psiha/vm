@@ -17,7 +17,7 @@
 //
 // The file includes only standard headers. A project that includes vm.cmake and
 // attaches psi.vm's dependencies to psi::vm alone can therefore still compile it.
-// allocators/allocator_base.hpp and containers/abi.hpp declare the functions.
+// allocators/allocator_base.hpp declares the functions.
 // The definitions here must spell the parameter types exactly as the declarations
 // do: with no declaration in sight, the Microsoft ABI puts even a parameter's top
 // level const into the symbol name.

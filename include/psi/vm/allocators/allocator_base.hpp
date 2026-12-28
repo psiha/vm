@@ -95,6 +95,9 @@ namespace detail
     template <typename T>
     inline constexpr std::uint8_t safe_alignof_v{ alignof( std::conditional_t<( requires { sizeof( T ); } ), T, std::max_align_t> ) };
 
+    // An index or a count past the bounds of a container.
+    [[ noreturn ]] PSI_COLD void throw_out_of_range( char const * msg );
+
     // Reports a failed allocation. The Full overcommit policy lets callers be
     // noexcept, so there it ends the program with a message instead of throwing.
 #if PSI_MALLOC_OVERCOMMIT != PSI_OVERCOMMIT_Full
