@@ -5,9 +5,9 @@
 #       and no memory mapping code.
 #   psi::vm_containers (psi_vm_containers)
 #       The containers (vector, heap_vector, fc_vector, small_vector,
-#       strided_vector, dynamic_bitset, ranked_bitset, the flat maps and sets,
-#       ...), their allocators and their out-of-line error functions. It compiles
-#       no memory mapping code.
+#       strided_vector, dynamic_bitset, ranked_bitset, jagged_array, the flat
+#       maps and sets, ...), their allocators and their out-of-line error
+#       functions. It compiles no memory mapping code.
 #   psi::vm (psi_vm)
 #       Everything: the memory mapping code and the containers that are built on
 #       it (vm_vector, mmap_threshold_vector, b_plus_tree). It links
@@ -112,6 +112,7 @@ set( vm_containers_headers
     psi/vm/containers/growth_policy.hpp
     psi/vm/containers/heap_vector.hpp
     psi/vm/containers/is_trivially_moveable.hpp
+    psi/vm/containers/jagged_array.hpp
     psi/vm/containers/ordered_pointer.hpp
     psi/vm/containers/ranked_bitset.hpp
     psi/vm/containers/small_vector.hpp

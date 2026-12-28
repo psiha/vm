@@ -12,6 +12,7 @@
 #include <psi/vm/containers/flat_map.hpp>
 #include <psi/vm/containers/flat_set.hpp>
 #include <psi/vm/containers/heap_vector.hpp>
+#include <psi/vm/containers/jagged_array.hpp>
 #include <psi/vm/containers/ranked_bitset.hpp>
 #include <psi/vm/containers/small_vector.hpp>
 #include <psi/vm/containers/strided_vector.hpp>
@@ -143,6 +144,14 @@ std::size_t from_a_temporary_ranked_bitset()
 {
     auto const & bits = ranked_bitset{ dynamic_bitset( 3, true ) }.bits(); // expected-warning {{temporary bound to local reference}}
     return bits.count();
+}
+
+int from_a_temporary_jagged_array()
+{
+    auto const row    = jagged_array<int>()[ 0 ];        // expected-warning {{temporary whose address is used as value of local variable}}
+    auto const values = jagged_array<int>().values();    // expected-warning {{temporary whose address is used as value of local variable}}
+    auto const sorted = sorted_jagged_array<int>()[ 0 ]; // expected-warning {{temporary whose address is used as value of local variable}}
+    return row[ 0 ] + values[ 0 ] + sorted[ 0 ];
 }
 
 int from_temporary_filled_sorted_range()
