@@ -14,7 +14,7 @@
 ///
 /// All layouts are trivially relocatable when T is (just memcpy the object).
 ///
-/// The Allocator (void: crt_allocator) counts elements in sz_t and has no state:
+/// The Allocator (void: default_allocator) counts elements in sz_t and has no state:
 /// the object has no room for it.
 ///
 /// Copyright (c) Domagoj Saric.
@@ -30,7 +30,7 @@
 //------------------------------------------------------------------------------
 #pragma once
 
-#include <psi/vm/allocators/crt.hpp>
+#include <psi/vm/allocators/default_allocator.hpp>
 #include <psi/vm/containers/growth_policy.hpp>
 #include <psi/vm/containers/is_trivially_moveable.hpp>
 #include <psi/vm/containers/trivially_destructible_after_move.hpp>
@@ -135,7 +135,7 @@ public:
 
     using size_type      = sz_t;
     using value_type     = T;
-    using allocator_type = std::conditional_t<std::is_void_v<Allocator>, crt_allocator<T, sz_t>, Allocator>;
+    using allocator_type = std::conditional_t<std::is_void_v<Allocator>, default_allocator<T, sz_t>, Allocator>;
 
 private:
     using al = allocator_type;

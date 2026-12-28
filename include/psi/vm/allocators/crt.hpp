@@ -19,7 +19,9 @@
 
 #include <boost/assert.hpp>
 
+#include <algorithm> // min
 #include <cstdint>
+#include <limits>
 #include <memory>  // assume_aligned
 //------------------------------------------------------------------------------
 namespace psi::vm
@@ -92,7 +94,7 @@ struct crt_allocator
     template <std::uint8_t alignment = detail::safe_alignof_v<T>>
     [[ nodiscard, gnu::pure ]] static size_type size( const_pointer const p, size_type /*requested*/ = 0 ) noexcept
     {
-        return static_cast<size_type>( detail::crt_usable_size( p, alignment ) / sizeof( T ) );
+        return static_cast<size_type>( std::min<std::size_t>( detail::crt_usable_size( p, alignment ) / sizeof( T ), std::numeric_limits<size_type>::max() ) );
     }
 
     /// Release unused memory back to the OS.

@@ -56,9 +56,6 @@ struct heap_options
 {
     std::uint8_t alignment     { 0    }; // 0 -> default
     bool         cache_capacity{ true }; // false if you never want a cached capacity field
-    // MSVC CRT's size() (_msize) is slow and does not report usable slack — see
-    // crt_allocator::size_reports_usable_capacity. Mimalloc (default shell when
-    // PSI_VM_HAS_MIMALLOC) caches usable capacity like other platforms.
     // When the value_type is an incomplete/recursive strong-typedef (the vector's
     // support_incomplete_types mode), the class-scope alignment constant must not
     // probe complete<T>/alignof(T): that probe is an ODR hazard that can flip to

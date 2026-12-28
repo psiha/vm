@@ -904,9 +904,9 @@ TEST( vector_storage, growth_policy_disabled )
     vec.push_back( 2 );
     vec.push_back( 3 );
     EXPECT_EQ( vec.size(), 3u );
-    // With growth disabled, capacity == size (exact-size allocations,
-    // though allocator may over-allocate slightly)
-    EXPECT_LE( vec.capacity(), vec.size() + 1u );
+    // With growth disabled, capacity == size, or what the allocator's smallest
+    // block has room for (glibc's: 24 bytes)
+    EXPECT_LE( vec.capacity() * sizeof( int ), 24u );
     EXPECT_EQ( vec[ 0 ], 1 );
     EXPECT_EQ( vec[ 2 ], 3 );
 }
@@ -1032,7 +1032,11 @@ struct moved_one_by_one
 TEST( vector_storage, length_past_the_ceiling_is_reported_on_the_in_place_expansion_path )
 {
     using element = moved_one_by_one;
-    using storage = heap_storage<element, std::uint16_t>;
+#if PSI_VM_HAS_MIMALLOC
+    using storage = heap_storage<element, std::uint16_t, mimalloc_allocator<std::byte, std::uint16_t>>;
+#else
+    using storage = heap_storage<element, std::uint16_t, crt_allocator     <std::byte, std::uint16_t>>;
+#endif
     using vec_t   = vector<storage>;
 
     static_assert( !is_trivially_moveable<element> );
