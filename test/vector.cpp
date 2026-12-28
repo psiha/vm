@@ -1768,6 +1768,91 @@ TEST( heap_vector_nontrivial, shrink_moves_not_memcpy_mimalloc         ) { shrin
 #endif
 TEST( heap_vector_nontrivial, shrink_moves_not_memcpy_default          ) { shrink_keeps_a_self_pointing_type_valid<void>(); }
 
+// An argument can be an element of the vector itself, or a part of one, whatever
+// that call does to the block and to the elements behind the position.
+namespace
+{
+    struct named { std::string name; bool operator==( named const & ) const = default; };
+
+    template <typename T>
+    T element( int const i )
+    {
+        // short ones, which are in the string object itself, and long ones
+        if constexpr ( std::is_same_v<T, std::string> )
+            return std::string( ( i & 1 ) ? 3 : 40, static_cast<char>( 'a' + i ) );
+        else if constexpr ( std::is_same_v<T, named> )
+            return { element<std::string>( i ) };
+        else
+            return T( i );
+    }
+} // anonymous namespace
+
+template <typename VecType>
+class own_elements_as_arguments : public testing::Test {};
+using OwnElementsTestTypes = ::testing::Types<
+    heap_vector<int>,
+    heap_vector<std::string>,
+    heap_vector<named>,
+    heap_vector<address_tracker>,
+    heap_vector<int            , std::uint32_t, heap_options{}, geometric_growth{}, true>,
+    heap_vector<std::string    , std::uint32_t, heap_options{}, geometric_growth{}, true>,
+    heap_vector<address_tracker, std::uint32_t, heap_options{ .cache_capacity = false }>,
+    small_vector<std::string, 4>,
+    small_vector<named, 4>
+>;
+TYPED_TEST_SUITE( own_elements_as_arguments, OwnElementsTestTypes );
+
+TYPED_TEST( own_elements_as_arguments, are_read_before_the_vector_changes )
+{
+    using T = typename TypeParam::value_type;
+    auto const same{ []( T const & a, T const & b )
+    {
+        if constexpr ( std::is_same_v<T, address_tracker> )
+            return a.valid() && ( a.value == b.value );
+        else
+            return a == b;
+    } };
+    for ( bool const full : { false, true } )
+    {
+        for ( unsigned source{ 0 }; source < 4; ++source )
+        {
+            auto const check{ [ & ]( auto const & change )
+            {
+                TypeParam      vec;
+                std::vector<T> expected;
+                expected.reserve( 100 );
+                if ( !full )
+                    vec.reserve( 100 );
+                for ( int i{ 0 }; i < 4; ++i )
+                {
+                    vec     .push_back( element<T>( i ) );
+                    expected.push_back( element<T>( i ) );
+                }
+                while ( full && ( vec.size() < vec.capacity() ) )
+                {
+                    vec     .push_back( element<T>( 5 ) );
+                    expected.push_back( element<T>( 5 ) );
+                }
+                change( vec      );
+                change( expected );
+                EXPECT_TRUE( std::ranges::equal( vec, expected, same ) ) << "full: " << full << ", element " << source;
+            } };
+            using sz_t = typename TypeParam::size_type;
+            check( [ & ]( auto & v ) { v.push_back   (                v[ source ] ); } );
+            check( [ & ]( auto & v ) { v.emplace_back(                v[ source ] ); } );
+            check( [ & ]( auto & v ) { v.insert ( v.begin()         , v[ source ] ); } );
+            check( [ & ]( auto & v ) { v.insert ( v.begin() + 2     , v[ source ] ); } );
+            check( [ & ]( auto & v ) { v.insert ( v.end  ()         , v[ source ] ); } );
+            check( [ & ]( auto & v ) { v.emplace( v.begin() + 1     , v[ source ] ); } );
+            check( [ & ]( auto & v ) { v.insert ( v.begin()    , sz_t{ 2 }, v[ source ] ); } );
+            check( [ & ]( auto & v ) { v.insert ( v.begin() + 1, sz_t{ 9 }, v[ source ] ); } );
+            check( [ & ]( auto & v ) { v.resize ( static_cast<sz_t>( v.size() + 50 ), v[ source ] ); } );
+            if constexpr ( std::is_same_v<T, named> )
+                check( [ & ]( auto & v ) { v.emplace_back( v[ source ].name ); } );
+        }
+    }
+}
+
 TEST( heap_vector_nontrivial, copy_constructor )
 {
     heap_vector<address_tracker> src;
