@@ -3,10 +3,11 @@
 /// \file fwd.hpp
 /// -------------
 ///
-/// Forward declaration of box, for headers that only name it (as a pointer, a
-/// reference, or a parameter or result of a function that is only declared). A
-/// data member, a base or a call needs box.hpp. The value type has to be
-/// complete only where a member function that touches the value is used.
+/// Forward declarations of box and thin_vector, for headers that only name them
+/// (as a pointer, a reference, or a parameter or result of a function that is
+/// only declared). A data member, a base or a call needs box.hpp or
+/// thin_vector.hpp. The element type can be incomplete with either: it has to
+/// be complete only where a member function that touches an element is used.
 ///
 /// Copyright (c) Domagoj Saric.
 ///
@@ -21,6 +22,9 @@
 //------------------------------------------------------------------------------
 #pragma once
 
+#include <psi/vm/containers/growth_policy.hpp>
+
+#include <cstdint>
 //------------------------------------------------------------------------------
 namespace psi::vm
 {
@@ -46,6 +50,19 @@ struct box_options
 template <typename T, box_options options = {}>
 class box;
 
+
+template <typename Storage, geometric_growth Growth, bool support_incomplete_types>
+class vector;
+
+/// The Header of a thin_storage that holds only a size and elements.
+struct no_header {};
+
+template <typename T, typename sz_t = std::uint32_t, typename Header = no_header, typename Allocator = void>
+class thin_storage;
+
+/// A vector that is one pointer wide: see storage/thin.hpp.
+template <typename T, typename sz_t = std::uint32_t, typename Header = no_header, geometric_growth growth = geometric_growth{}>
+using thin_vector = vector<thin_storage<T, sz_t, Header>, growth, true>;
 
 //------------------------------------------------------------------------------
 } // namespace psi::vm

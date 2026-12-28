@@ -10,6 +10,7 @@
 /// Usage:
 ///   vector<vm_storage<T>>                      → vm_vector<T>
 ///   vector<heap_storage<T, crt_allocator<T>>>  → heap_vector<T>
+///   vector<thin_storage<T>>                    → thin_vector<T>
 ///   vector<fixed_storage<T, N>>                → fc_vector<T, N>
 ///   vector<sbo_hybrid<T, N>>                   → small_vector<T, N>
 ///
@@ -237,6 +238,9 @@ consteval bool vector_destroys_elements() noexcept {
 ///     bool storage_try_expand_capacity(size_type) noexcept
 ///     void storage_shrink_to_fit() noexcept
 ///     void swap(Storage &) noexcept
+///     T* storage_init_like(Storage const &) (for a storage that holds more than
+///         the elements: storage_init() for the size of the other storage, with
+///         the rest copied from it)
 ///
 /// A gsl::Owner (it owns the elements it views), so clang warns, as it does for
 /// the standard containers, when a gsl::Pointer (a std::span, an
@@ -255,6 +259,7 @@ class [[ nodiscard, clang::trivial_abi, gsl::Owner( typename Storage::value_type
 
 public:
     using psi_vm_vector_tag      = void; // tag for constraining free comparison operators
+    using storage_type           = storage_t; // what the converting constructor takes
     using value_type             = typename storage_t::value_type;
     using size_type              = typename storage_t::size_type;
     using       pointer          = value_type       *;
@@ -415,6 +420,14 @@ private:
         {
             std::uninitialized_value_construct_n( gcc_dse_workaround( this->data() ), this->size() );
         }
+    }
+
+    // The copy constructor's: copies other's elements to dst, this vector's
+    // still uninitialized elements.
+    constexpr void copy_construct_elements( vector const & other, value_type * const dst )
+    {
+        try { std::uninitialized_copy_n( other.data(), other.size(), dst ); }
+        catch( ... ) { storage_t::storage_free(); throw; }
     }
 
 public:
@@ -1633,11 +1646,13 @@ public:
         {
             std::memcpy( static_cast<void *>( this ), &other, sizeof( *this ) );
         }
+        else if constexpr ( requires { storage_t::storage_init_like( other ); } )
+        {
+            copy_construct_elements( other, storage_t::storage_init_like( other ) );
+        }
         else if ( other.size() )
         {
-            auto * dst{ storage_t::storage_init( other.size() ) };
-            try { std::uninitialized_copy_n( other.data(), other.size(), dst ); }
-            catch( ... ) { storage_t::storage_free(); throw; }
+            copy_construct_elements( other, storage_t::storage_init( other.size() ) );
         }
     }
 

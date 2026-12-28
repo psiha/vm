@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring> // memcpy
 #include <exception>
 #include <limits>
 #include <memory>
@@ -142,18 +143,45 @@ namespace detail
             return allocator.size( address, requested );
     }
 
-    //! A block just obtained from a byte counting allocator, with how many
-    //! bytes of it can be used (the allocator's own count, which can exceed
-    //! the request).
+    //! The largest element count that size_type can hold and whose bytes, behind
+    //! elements_offset others, byte_count_type can count.
+    template <std::unsigned_integral size_type, std::unsigned_integral byte_count_type, typename T, std::size_t elements_offset = 0>
+    [[ nodiscard ]] consteval size_type max_element_count() noexcept
+    {
+        return static_cast<size_type>( std::min<std::uintmax_t>
+        (
+            std::numeric_limits<size_type>::max(),
+            ( std::numeric_limits<byte_count_type>::max() - elements_offset ) / sizeof( T )
+        ));
+    }
+
+    //! Refuses a count past max (see length_error). The test vanishes where
+    //! size_type cannot hold such a count, and only the failure is a call, so a
+    //! constant count folds the test away.
+    template <auto max, bool reportable>
+    [[ nodiscard ]] constexpr auto checked_element_count( decltype( max ) const count ) noexcept( !reportable )
+    {
+        if constexpr ( max < std::numeric_limits<decltype( max )>::max() )
+        {
+            if ( count > max ) [[ unlikely ]]
+                length_error<reportable>();
+        }
+        return count;
+    }
+
+    //! A block of an allocator, with how much of it can be used (the allocator's
+    //! own count, which can exceed the request).
     template <typename Shell>
     struct heap_block
     {
         typename Shell::pointer   address;
-        typename Shell::size_type usable_bytes;
+        typename Shell::size_type usable;
     };
 
-    //! The allocator calls of heap_storage's cold paths (growth and
-    //! relocation), counted in BYTES. Nothing in them depends on the element
+    //! The allocator calls of the cold paths (growth, relocation, shrinking) of
+    //! the storages that own one block, with sizes in the unit that the
+    //! allocator counts in: bytes for all but heap_storage with an element
+    //! typed Allocator. Nothing in the calls depends on the element
     //! type, so a program holds one copy of each for every (allocator, size
     //! counter, alignment) it uses instead of one for every element type -
     //! the allocator's inlined fast paths (malloc, realloc, free, usable
@@ -161,7 +189,8 @@ namespace detail
     //! large. They are cold because a caller reaches them only past its
     //! capacity check. They are preserve_most, like their callers, so that a
     //! caller does not save registers around them: only these shared copies
-    //! do. grow() is the exception (see there).
+    //! do. grow() and the functions for one element type are the exceptions
+    //! (see there).
     //!
     //! `alignment` is what the allocator is asked for: callers pass
     //! small_block_alignment for every smaller alignment, because every block
@@ -188,6 +217,9 @@ namespace detail
             return { address, usable( shell, address, new_bytes ) };
         }
 
+        // CRT's _expand only works on regular malloc allocations.
+        static consteval bool in_place_ops_usable() noexcept { return !Shell::in_place_ops_require_default_alignment || ( alignment <= guaranteed_alignment ); }
+
         // For elements that are moved one by one: expands old_block in place
         // if the allocator can, otherwise allocates a fresh block. A result
         // address that differs from old_block is a block to move the elements
@@ -195,8 +227,7 @@ namespace detail
         [[ nodiscard, gnu::cold, clang::preserve_most ]]
         static block expand_or_allocate( Shell & shell, pointer const old_block, size_type const new_bytes )
         {
-            // CRT's _expand only works on regular malloc allocations.
-            if constexpr ( has_try_expand<Shell> && ( !Shell::in_place_ops_require_default_alignment || alignment <= detail::guaranteed_alignment ) )
+            if constexpr ( has_try_expand<Shell> && in_place_ops_usable() )
             {
                 if ( shell.try_expand( old_block, new_bytes ) )
                     return { old_block, usable( shell, old_block, new_bytes ) };
@@ -211,8 +242,106 @@ namespace detail
             shell.template deallocate<alignment>( address, bytes );
         }
 
+        // Moves `count` elements of a T that cannot be moved bitwise out of
+        // old_block into new_block, and releases old_block. The elements start
+        // elements_offset bytes into either block, and what is in front of them
+        // moves with them, bit by bit. If a move throws, new_block is released
+        // and old_block stays the owner, with the elements moved until then in
+        // their moved-from state. The moves are the only part that depends on
+        // the element type.
+        // Cold, like its callers: otherwise Clang -O2 and -O3 build larger programs.
+        template <typename T, std::size_t elements_offset = 0>
+        [[ gnu::cold ]]
+        static void relocate( Shell & shell, pointer const old_block, size_type const old_size, pointer const new_block, size_type const new_size, std::size_t const count )
+        {
+            block_guard<Shell, alignment> guard{ shell, new_block, new_size };
+            auto * const elements{ elements_in<T, elements_offset>( old_block ) };
+            std::uninitialized_move_n( elements, count, elements_in<T, elements_offset>( new_block ) );
+            guard.release(); // move succeeded, take ownership
+            if constexpr ( elements_offset != 0 )
+                std::memcpy( new_block, old_block, elements_offset );
+            if constexpr ( !trivially_destructible_after_move_assignment<T> )
+                std::destroy_n( elements, count );
+            release( shell, old_block, old_size );
+        }
+
+        // Makes room for new_size: the first block when there is no old_block,
+        // otherwise old_block enlarged, or replaced by a block that its `count`
+        // elements were moved into. See relocate() for elements_offset and for a
+        // move that throws.
+        // Forced inline: Clang, and GCC with LTO, then need fewer instructions to grow small vectors, and Clang builds smaller programs.
+        template <typename T, std::size_t elements_offset = 0>
+        [[ nodiscard, gnu::always_inline ]]
+        static block grow_elements( Shell & shell, pointer const old_block, size_type const old_size, size_type const new_size, std::size_t const count )
+        {
+            if constexpr ( is_trivially_moveable<T> )
+                return grow( shell, old_block, old_size, new_size );
+            else
+            {
+                if ( !old_block ) [[ unlikely ]]
+                    return grow( shell, nullptr, 0, new_size );
+                auto const grown{ expand_or_allocate( shell, old_block, new_size ) };
+                if ( grown.address != old_block )
+                    relocate<T, elements_offset>( shell, old_block, old_size, grown.address, new_size, count );
+                return grown;
+            }
+        }
+
+        // Releases what old_block, of the usable size old_size, has past
+        // new_size: in place where the allocator can, otherwise by moving the
+        // `count` elements that are left into a block of the new size. It cannot
+        // report a failure: old_block is kept if there is no memory, if a move
+        // throws, or if the new block would not be smaller.
+        // Cold, like its callers: otherwise Clang -O2 and -O3 build larger programs.
+        template <typename T, std::size_t elements_offset = 0>
+        [[ nodiscard, gnu::cold ]]
+        static block shrink_elements( Shell & shell, pointer const old_block, size_type const old_size, size_type const new_size, std::size_t const count ) noexcept
+        {
+            block const kept{ old_block, old_size };
+            if ( new_size == old_size )
+                return kept;
+            if constexpr ( is_trivially_moveable<T> )
+            {
+                auto const address{ shell.template shrink_to<alignment>( old_block, old_size, new_size ) };
+                return { address, usable( shell, address, new_size ) };
+            }
+            else
+            {
+                // try_expand() never moves a block, and to a smaller size it is an
+                // in place shrink. Its success can release nothing (mi_expand).
+                if constexpr ( in_place_ops_usable() && ( has_try_shrink_in_place<Shell> || has_try_expand<Shell> ) )
+                {
+                    bool shrunk;
+                    if constexpr ( has_try_shrink_in_place<Shell> )
+                        shrunk = shell.try_shrink_in_place( old_block, old_size, new_size );
+                    else
+                        shrunk = shell.try_expand( old_block, new_size );
+                    if ( shrunk )
+                    {
+                        auto const left{ usable_size<alignment>( shell, old_block, new_size ) };
+                        if ( left < old_size )
+                            return { old_block, left };
+                    }
+                }
+                try
+                {
+                    auto const smaller{ grow( shell, nullptr, 0, new_size ) };
+                    if ( usable_size<alignment>( shell, smaller.address, new_size ) >= old_size )
+                    {
+                        release( shell, smaller.address, new_size );
+                        return kept;
+                    }
+                    relocate<T, elements_offset>( shell, old_block, old_size, smaller.address, new_size, count );
+                    return smaller;
+                }
+                catch ( ... ) { return kept; }
+            }
+        }
+
     private:
-        [[ gnu::always_inline ]]
+        template <typename T, std::size_t elements_offset>
+        static T * elements_in( pointer const address ) noexcept { return reinterpret_cast<T *>( reinterpret_cast<std::byte *>( address ) + elements_offset ); }
+
         static size_type usable( [[ maybe_unused ]] Shell const & shell, [[ maybe_unused ]] pointer const address, size_type const requested_bytes ) noexcept
         {
             if constexpr ( report_usable )
@@ -285,10 +414,7 @@ public:
     //! `size_type` can express in bytes.
     [[ nodiscard ]] static constexpr size_type max_size() noexcept
     {
-        auto constexpr shell_max{ static_cast<std::uintmax_t>( std::numeric_limits<typename shell_t::size_type>::max() ) };
-        auto constexpr count_max{ static_cast<std::uintmax_t>( std::numeric_limits<                  size_type>::max() ) };
-        auto constexpr by_bytes { shell_max / sizeof( value_type ) };
-        return static_cast<size_type>( ( by_bytes < count_max ) ? by_bytes : count_max );
+        return detail::max_element_count<size_type, typename shell_t::size_type, value_type>();
     }
 
 public:
@@ -312,18 +438,16 @@ private:
     [[nodiscard]] static constexpr typename shell_t::size_type shell_byte_count( size_type const element_count )
         noexcept( !length_error_is_reportable )
     {
-        // The test itself vanishes whenever the ceiling provably cannot be
-        // reached (the usual `size_type == std::size_t` case), which is why
-        // guarding here costs nothing on the common instantiations - the
-        // original reason it was left out. It also stays in this inlinable
-        // function while only the failure path is outlined+cold, so a
-        // compile-time-constant `element_count` still folds the branch away.
-        if constexpr ( max_size() < std::numeric_limits<size_type>::max() )
-        {
-            if ( element_count > max_size() ) [[ unlikely ]]
-                detail::length_error<length_error_is_reportable>();
-        }
-        return static_cast<typename shell_t::size_type>( byte_count( element_count ) );
+        return static_cast<typename shell_t::size_type>( byte_count( detail::checked_element_count<max_size(), length_error_is_reportable>( element_count ) ) );
+    }
+    //! An element count in the unit that the allocator counts in.
+    [[nodiscard]] static constexpr typename shell_t::size_type shell_size( size_type const element_count )
+        noexcept( !length_error_is_reportable )
+    {
+        if constexpr ( shell_path )
+            return shell_byte_count( element_count );
+        else
+            return static_cast<typename shell_t::size_type>( detail::checked_element_count<max_size(), length_error_is_reportable>( element_count ) );
     }
 
     constexpr shell_t       & shell()       noexcept { return static_cast<shell_t       &>( *this ); }
@@ -336,8 +460,8 @@ private:
     // Void-Allocator path: shell_* forward typed element ops to the byte shell (see above).
     [[ nodiscard ]] pointer shell_allocate( size_type const element_count ) { return reinterpret_cast<pointer>( shell().template allocate<alignment>( shell_byte_count( element_count ) ) ); }
     void shell_deallocate( pointer const ptr, size_type const element_capacity ) noexcept { shell().template deallocate<alignment>( reinterpret_cast<typename shell_t::pointer>( ptr ), shell_byte_count( element_capacity ) ); }
-    [[ nodiscard ]] pointer shell_grow_to( pointer const ptr, size_type const current_capacity, size_type const target_capacity ) { return reinterpret_cast<pointer>( shell().template grow_to<alignment>( reinterpret_cast<typename shell_t::pointer>( ptr ), shell_byte_count( current_capacity ), shell_byte_count( target_capacity ) ) ); }
-    [[ nodiscard ]] pointer shell_shrink_to( pointer const ptr, size_type const current_size, size_type const target_size ) noexcept { return reinterpret_cast<pointer>( shell().template shrink_to<alignment>( reinterpret_cast<typename shell_t::pointer>( ptr ), shell_byte_count( current_size ), shell_byte_count( target_size ) ) ); }
+    // The block as the allocator's own pointer type.
+    [[ nodiscard ]] typename shell_t::pointer shell_address() const noexcept { return reinterpret_cast<typename shell_t::pointer>( p_array_ ); }
     //! How many elements the allocator says the block can hold.
     [[ nodiscard ]] size_type usable_capacity( size_type const requested ) const noexcept
     {
@@ -535,42 +659,16 @@ public:
             // skip realloc, just update metadata. The allocator may release
             // trailing pages but the pointer is stable.
             if constexpr ( has_try_shrink_in_place<al> )
-            {
-                if constexpr ( shell_path )
-                    BOOST_VERIFY( shell().try_shrink_in_place( reinterpret_cast<typename shell_t::pointer>( p_array_ ), shell_byte_count( known_capacity() ), shell_byte_count( target_size ) ) );
-                else
-                    BOOST_VERIFY( alloc().try_shrink_in_place( p_array_, known_capacity(), target_size ) );
-            }
-        }
-        else
-        if constexpr ( is_trivially_moveable<T> )
-        {
-            // May move the block (realloc): a bitwise relocation is fine here.
-            if constexpr ( shell_path )
-                p_array_ = shell_shrink_to( p_array_, known_capacity(), target_size );
-            else
-                p_array_ = alloc().template shrink_to<alignment>( p_array_, known_capacity(), target_size );
+                BOOST_VERIFY( shell().try_shrink_in_place( shell_address(), shell_size( known_capacity() ), shell_size( target_size ) ) );
         }
         else
         {
-            // A realloc may move the block on a shrink too (mimalloc does when
-            // more than half of it would be left unused), and moves it bitwise,
-            // which a T that is not trivially moveable does not survive. So,
-            // as growth does: in place where the allocator can release the
-            // tail there, else the elements are moved into a block of the
-            // target size.
-            auto const old_capacity{ capacity() };
-            if ( shrink_block_in_place( target_size ) )
-            {
-                storage_shrink_size_to( target_size );
-                update_capacity       ( target_size );
-                if ( capacity() < old_capacity ) // (an in-place "success" may release nothing - mi_expand)
-                    return data();
-            }
-            // Non-binding (this cannot report a failure): if the allocation or
-            // a move throws, the block is kept as it is.
-            try { relocate_to( target_size, capacity(), target_size ); }
-            catch ( ... ) { storage_shrink_size_to( target_size ); return data(); }
+            // (the real capacity: with the size alone a tight block could not
+            // be told from one with room)
+            auto const block{ block_ops::template shrink_elements<T>( shell(), shell_address(), shell_size( capacity() ), shell_size( target_size ), target_size ) };
+            storage_shrink_size_to( target_size );
+            adopt( block, target_size );
+            return data();
         }
         BOOST_ASSUME( p_array_ );
         BOOST_ASSUME( is_aligned( p_array_, alignment ) );
@@ -628,168 +726,29 @@ public:
     }
 
 private:
-    // Makes a block the allocator just provided (counted in bytes) this
-    // storage's memory: sets the pointer and, when the capacity is cached, the
-    // capacity: the request or, when the allocator reports a larger usable
-    // size, that. This is the one typed step of a growth.
+    // Makes a block of the allocator this storage's memory: sets the pointer and,
+    // when the capacity is cached, the capacity: the request or, when the
+    // allocator reports a larger usable size, that.
     void adopt( typename block_ops::block const block, [[ maybe_unused ]] size_type const requested_capacity ) noexcept
     {
         p_array_ = reinterpret_cast<pointer>( block.address );
         if constexpr ( options.cache_capacity )
         {
             // See update_capacity for why the request is a floor.
-            capacity_ = std::max<size_type>( requested_capacity, static_cast<size_type>( block.usable_bytes / sizeof( value_type ) ) );
+            capacity_ = std::max<size_type>( requested_capacity, static_cast<size_type>( block.usable / ( shell_path ? sizeof( value_type ) : 1 ) ) );
             BOOST_ASSERT( cache_usable || usable_capacity( requested_capacity ) >= requested_capacity );
         }
     }
 
-    // block_ops holds everything the element type does not influence (one
-    // copy per allocator and alignment). What this function holds is the unit
-    // conversion and, for elements that cannot be moved bitwise, relocate_into.
+    // block_ops holds everything the element type does not influence (one copy per
+    // allocator and alignment). What this function adds is the unit conversion
+    // and the moves of elements that cannot be moved bitwise.
     [[ gnu::cold, clang::preserve_most ]]
-    void do_grow( size_type const new_capacity, size_type const cached_current_capacity )
+    void do_grow( size_type const new_capacity, size_type const current_capacity )
     {
-        if constexpr ( shell_path )
-        {
-            BOOST_ASSUME( p_array_ || !size_ );
-            BOOST_ASSUME( !p_array_ || ( cached_current_capacity == capacity() ) );
-            if constexpr ( is_trivially_moveable<T> )
-            {
-                // Safe to use realloc (bitwise relocation); with no block yet that is the initial allocation.
-                adopt(
-                    block_ops::grow(
-                        shell(),
-                        reinterpret_cast<typename shell_t::pointer>( p_array_ ),
-                        p_array_ ? shell_byte_count( cached_current_capacity ) : typename shell_t::size_type{},
-                        shell_byte_count( new_capacity )
-                    ),
-                    new_capacity
-                );
-            }
-            else
-            {
-                if ( !p_array_ ) [[ unlikely ]] // initial allocation: no elements to relocate
-                {
-                    adopt( block_ops::grow( shell(), nullptr, 0, shell_byte_count( new_capacity ) ), new_capacity );
-                    return;
-                }
-                auto const old_block{ reinterpret_cast<typename shell_t::pointer>( p_array_ ) };
-                auto const block    { block_ops::expand_or_allocate( shell(), old_block, shell_byte_count( new_capacity ) ) };
-                if ( block.address == old_block ) // expanded in place
-                    adopt( block, new_capacity );
-                else
-                    relocate_into( block, new_capacity, cached_current_capacity, size_ );
-            }
-        }
-        else
-        {
-            // Initial allocation (empty vector) -- no existing elements to relocate.
-            if ( !p_array_ ) [[ unlikely ]]
-            {
-                BOOST_ASSUME( !size_ );
-                p_array_ = alloc().template allocate<alignment>( new_capacity );
-                update_capacity( new_capacity );
-                return;
-            }
-
-            BOOST_ASSUME( cached_current_capacity == capacity() );
-            // Gate try_expand on alignment: CRT's _expand only works on regular malloc allocations.
-            constexpr bool can_try_expand{
-                has_try_expand<al> &&
-                ( !al::in_place_ops_require_default_alignment || alignment <= detail::guaranteed_alignment )
-            };
-            if constexpr ( is_trivially_moveable<T> )
-            {
-                // Safe to use realloc (bitwise relocation)
-                p_array_ = alloc().template grow_to<alignment>( p_array_, cached_current_capacity, new_capacity );
-            }
-            else
-            {
-                if constexpr ( can_try_expand )
-                {
-                    if ( !alloc().try_expand( p_array_, new_capacity ) )
-                        relocate_to( new_capacity, cached_current_capacity );
-                }
-                else
-                {
-                    relocate_to( new_capacity, cached_current_capacity );
-                }
-            }
-            update_capacity( new_capacity );
-        }
-    }
-
-    // Relocate all elements to a fresh allocation of new_cap.
-    // Only called for non-trivially-moveable T (realloc is unsafe for them).
-    // Exception-safe: uninitialized_move_n destroys partially-constructed
-    // destination elements on exception; unique_ptr frees the new allocation.
-    void relocate_to( size_type const new_cap, size_type const old_cap ) { relocate_to( new_cap, old_cap, size_ ); }
-    // ...moving the first `count` elements (the rest, if any, already
-    // destroyed by the caller - a shrink).
-    void relocate_to( size_type const new_cap, [[ maybe_unused ]] size_type const old_cap, size_type const count )
-    {
-        if constexpr ( shell_path )
-            relocate_into( block_ops::grow( shell(), nullptr, 0, shell_byte_count( new_cap ) ), new_cap, old_cap, count );
-        else
-        {
-            auto * const new_ptr{ alloc().template allocate<alignment>( new_cap ) };
-            auto const free_new{ [ this, new_cap ]( value_type * p ) noexcept {
-                alloc().template deallocate<alignment>( p, new_cap );
-            } };
-            std::unique_ptr<value_type, decltype( free_new )> guard{ new_ptr, free_new };
-            std::uninitialized_move_n( p_array_, count, guard.get() );
-            auto * const relocated{ guard.release() }; // move succeeded, take ownership
-            if constexpr ( !trivially_destructible_after_move_assignment<T> )
-                std::destroy_n( p_array_, count );
-            alloc().template deallocate<alignment>( p_array_, options.cache_capacity ? old_cap : size_type{} );
-            p_array_ = relocated;
-        }
-    }
-    // The same relocation through the byte allocator calls, into a block the
-    // caller obtained; that block is released if a move throws. The moves are
-    // the only part that depends on the element type, so they are all that a
-    // growth, which this is inlined into, holds of its own per element type.
-    [[ gnu::always_inline ]]
-    void relocate_into( typename block_ops::block const block, size_type const new_cap, size_type const old_cap, size_type const count ) requires shell_path
-    {
-        using byte_pointer = typename shell_t::pointer;
-        auto const new_bytes{ shell_byte_count( new_cap ) };
-        auto const free_new{ [ this, new_bytes ]( value_type * const p ) noexcept {
-            block_ops::release( shell(), reinterpret_cast<byte_pointer>( p ), new_bytes );
-        } };
-        std::unique_ptr<value_type, decltype( free_new )> guard{ reinterpret_cast<pointer>( block.address ), free_new };
-        std::uninitialized_move_n( p_array_, count, guard.get() );
-        guard.release(); // move succeeded, take ownership
-        if constexpr ( !trivially_destructible_after_move_assignment<T> )
-            std::destroy_n( p_array_, count );
-        block_ops::release( shell(), reinterpret_cast<byte_pointer>( p_array_ ), shell_byte_count( options.cache_capacity ? old_cap : size_type{} ) );
-        adopt( block, new_cap );
-    }
-
-    // Shrinks the block without moving it, through the allocator's in-place
-    // shrink, or its in-place expansion (try_expand never moves a block, and
-    // to a smaller size it is an in-place shrink); false if it has neither or
-    // it refused.
-    bool shrink_block_in_place( [[ maybe_unused ]] size_type const target_size ) noexcept
-    {
-        if constexpr ( al::in_place_ops_require_default_alignment && ( alignment > detail::guaranteed_alignment ) )
-            return false;
-        else if constexpr ( has_try_shrink_in_place<al> )
-        {
-            if constexpr ( shell_path )
-                return shell().try_shrink_in_place( reinterpret_cast<typename shell_t::pointer>( p_array_ ), shell_byte_count( known_capacity() ), shell_byte_count( target_size ) );
-            else
-                return alloc().try_shrink_in_place( p_array_, known_capacity(), target_size );
-        }
-        else if constexpr ( has_try_expand<al> )
-        {
-            if constexpr ( shell_path )
-                return shell_try_expand( p_array_, target_size );
-            else
-                return alloc().try_expand( p_array_, target_size );
-        }
-        else
-            return false;
+        BOOST_ASSUME( p_array_ || !size_ );
+        BOOST_ASSUME( !p_array_ || ( current_capacity == capacity() ) );
+        adopt( block_ops::template grow_elements<T>( shell(), shell_address(), shell_size( current_capacity ), shell_size( new_capacity ), size_ ), new_capacity );
     }
 
     void update_capacity( [[ maybe_unused ]] size_type const requested_capacity ) noexcept
