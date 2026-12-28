@@ -1149,6 +1149,21 @@ TEST( vm_vector, a_header_that_does_not_fit_the_expected_layout_is_refused )
     }
 }
 
+TEST( vm_vector, writing_a_whole_header_leaves_the_next_one_unchanged )
+{
+    // Tail padding that the next, less aligned header would fit in.
+    struct first_header { std::uint64_t a{}; std::uint32_t b{}; };
+    struct  next_header { std::uint32_t value; };
+
+    psi::vm::vm_vector<std::uint32_t> vec;
+    ASSERT_TRUE( vec.map_memory( 0, header_info{ std::in_place_type<next_header> }.add_header<first_header>() )() );
+    auto const [ first, rest ]{ header_data<first_header>( vec.user_header_data() ) };
+    auto &       next         { *header_data<next_header>( rest ).first };
+    next.value = 42;
+    std::memset( static_cast<void *>( first ), 0xFF, sizeof( *first ) );
+    EXPECT_EQ( next.value, 42U );
+}
+
 //------------------------------------------------------------------------------
 } // namespace psi::vm
 //------------------------------------------------------------------------------

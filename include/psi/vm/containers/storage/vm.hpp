@@ -33,7 +33,6 @@
 #include <psi/vm/mappable_objects/file/utility.hpp>
 
 #include <psi/build/attributes.hpp>
-#include <psi/build/datasizeof.hpp>
 #include <psi/build/disable_warnings.hpp>
 
 #include <boost/assert.hpp>
@@ -113,8 +112,8 @@ struct header_info
     static std::uint8_t constexpr minimal_subheader_alignment{ alignof( int ) };
     static std::uint8_t constexpr minimal_data_alignment     { 32 };
 
-    // note: any potential benefit of __datasizeof (vs sizeof) is nullified with
-    // the use of alignof( T ) - TODO revise/expand on this as needed
+    // sizeof and not __datasizeof: a write of a whole header (memcpy, placement
+    // new) also writes its tail padding, so the next header must not start in it.
 
     constexpr header_info() = default;
     constexpr header_info( std::uint32_t const _size, std::uint8_t const _alignment, bool const _extendable = false, align_t const _data_extra_alignment = minimal_data_alignment ) noexcept
@@ -122,7 +121,7 @@ struct header_info
     {}
 
     template <typename T>
-    constexpr header_info( std::in_place_type_t<T>, bool const _extendable = false ) noexcept : header_info{ __datasizeof( T ), alignof( T ), _extendable } {}
+    constexpr header_info( std::in_place_type_t<T>, bool const _extendable = false ) noexcept : header_info{ sizeof( T ), alignof( T ), _extendable } {}
 
     template <typename AdditionalHeader>
     constexpr header_info add_header( bool const _extendable = false ) const noexcept // support chained headers (class hierarchies)
@@ -138,7 +137,7 @@ struct header_info
         // header_data's aligned one - a silent split between two views of the
         // same header stack. Padding to max(own, tail) makes the retrieval-time
         // fixup a no-op by construction and the size exact.
-        auto const padded_size        { align_up( __datasizeof( AdditionalHeader ), std::max( subheader_alignment, final_alignment() ) ) };
+        auto const padded_size        { align_up( sizeof( AdditionalHeader ), std::max( subheader_alignment, final_alignment() ) ) };
         return
         {
             static_cast<std::uint32_t>( padded_size + this->size ),
@@ -183,11 +182,11 @@ template <typename Header>
     auto const in_alignment{ header_info::minimal_subheader_alignment };
     if constexpr ( alignof( Header ) <= in_alignment ) // GCC 16 keeps the redundant alignment fixups despite std::assume_aligned (Clang 23 removes them), so skip them explicitly
     {
-        BOOST_ASSERT( hdr_storage.size() >= __datasizeof( Header ) );
+        BOOST_ASSERT( hdr_storage.size() >= sizeof( Header ) );
         return std::pair
         {
             reinterpret_cast<Header *>( hdr_storage.data() ),
-            hdr_storage.subspan( align_up<in_alignment>( __datasizeof( Header ) ) )
+            hdr_storage.subspan( align_up<in_alignment>( sizeof( Header ) ) )
         };
     }
     else
@@ -195,11 +194,11 @@ template <typename Header>
         auto const     raw_data { std::assume_aligned<in_alignment>( hdr_storage.data() ) };
         auto const aligned_data { align_up<alignof( Header )>( raw_data ) };
         auto const aligned_space{ static_cast<std::uint32_t>( hdr_storage.size() ) - unsigned( aligned_data - raw_data ) };
-        BOOST_ASSUME( aligned_space >= __datasizeof( Header ) );
+        BOOST_ASSUME( aligned_space >= sizeof( Header ) );
         return std::pair
         {
             reinterpret_cast<Header *>( aligned_data ),
-            std::span{ align_up<in_alignment>( aligned_data + __datasizeof( Header ) ), aligned_space - __datasizeof( Header ) }
+            std::span{ align_up<in_alignment>( aligned_data + sizeof( Header ) ), aligned_space - sizeof( Header ) }
         };
     }
 } // header_data()
