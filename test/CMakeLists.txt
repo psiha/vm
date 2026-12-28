@@ -59,6 +59,7 @@ set( vm_test_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/attributed_span.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/b+tree.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/b+tree_space.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/box.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/cow.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/detail_namespace.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/discard.cpp"

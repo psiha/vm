@@ -247,6 +247,8 @@ include/psi/vm/
 │   │   ├── mmap_threshold.hpp mmap_threshold_storage (heap block below a size threshold, a mapping above)
 │   │   ├── fixed.hpp       fixed_storage (inline, compile-time capacity)
 │   │   └── sbo_hybrid.hpp  sbo_hybrid (inline buffer + heap spill, 3 layout modes)
+│   ├── fwd.hpp             Declarations of vector, thin_vector and box
+│   ├── box.hpp             box<T> (one value on the heap, copied with its owner)
 │   ├── vector.hpp          vector<Storage, Growth> unified template
 │   ├── heap_vector.hpp     heap_vector<T> type alias (= vector<heap_storage<T>>)
 │   ├── fc_vector.hpp       fc_vector<T,N> type alias (= vector<fixed_storage<T,N>>)
