@@ -74,6 +74,45 @@ TEST( vector_storage, heap_storage_basic )
     EXPECT_EQ( vec[ 2 ], 7 );
 }
 
+// MSVC's CRT has a separate usable size function for its aligned blocks.
+TEST( vector_storage, an_over_aligned_block_answers_for_its_usable_size )
+{
+    struct alignas( 64 ) over_aligned { std::uint64_t value; };
+    using bytes = crt_allocator<std::byte, std::size_t>;
+
+    auto * const block{ bytes::allocate<64>( 640 ) };
+    EXPECT_GE( detail::usable_size<64>( bytes{}, block, 640 ), 640U );
+    bytes::deallocate<64>( block );
+
+    vector<heap_storage<over_aligned, std::size_t, bytes>> vec;
+    for ( std::uint64_t i{ 0 }; i < 100; ++i )
+    {
+        vec.push_back( over_aligned{ i } );
+        ASSERT_GE( vec.capacity(), vec.size() );
+    }
+    EXPECT_EQ( vec[ 99 ].value, 99U );
+}
+
+// The same with an allocator that counts elements, and an alignment that only the
+// storage knows: the element type does not have it.
+template <bool cache_capacity>
+void over_aligned_with_a_typed_allocator()
+{
+    vector<heap_storage<int, std::size_t, crt_allocator<int>, heap_options{ .alignment = 64, .cache_capacity = cache_capacity }>> vec;
+    for ( int i{ 0 }; i < 100; ++i )
+    {
+        vec.push_back( i );
+        ASSERT_GE( vec.capacity(), vec.size() );
+        ASSERT_LT( vec.capacity(), 1000U );
+    }
+    EXPECT_EQ( vec[ 99 ], 99 );
+}
+TEST( vector_storage, an_over_aligned_block_of_a_typed_allocator_answers_for_its_usable_size )
+{
+    over_aligned_with_a_typed_allocator<true >();
+    over_aligned_with_a_typed_allocator<false>();
+}
+
 TEST( vector_storage, heap_storage_grow )
 {
     using storage = heap_storage<std::uint32_t>;

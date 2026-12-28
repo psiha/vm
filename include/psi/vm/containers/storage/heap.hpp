@@ -130,6 +130,18 @@ namespace detail
     template <typename Allocator, typename sz_t>
     using heap_shell_t = std::conditional_t<std::is_void_v<Allocator>, default_allocator<std::byte, sz_t>, Allocator>;
 
+    //! The usable size of a block that was allocated with `alignment`. An
+    //! allocator whose answer depends on the alignment (MSVC's CRT keeps its
+    //! aligned blocks apart) takes it as a template parameter of size().
+    template <std::uint8_t alignment, typename Allocator>
+    inline auto usable_size( Allocator const & allocator, typename Allocator::const_pointer const address, typename Allocator::size_type const requested ) noexcept
+    {
+        if constexpr ( requires { allocator.template size<alignment>( address, requested ); } )
+            return allocator.template size<alignment>( address, requested );
+        else
+            return allocator.size( address, requested );
+    }
+
     //! A block just obtained from a byte counting allocator, with how many
     //! bytes of it can be used (the allocator's own count, which can exceed
     //! the request).
@@ -203,7 +215,7 @@ namespace detail
         static size_type usable( [[ maybe_unused ]] Shell const & shell, [[ maybe_unused ]] pointer const address, size_type const requested_bytes ) noexcept
         {
             if constexpr ( report_usable )
-                return shell.size( address, requested_bytes );
+                return usable_size<alignment>( shell, address, requested_bytes );
             else
                 return requested_bytes;
         }
@@ -325,7 +337,14 @@ private:
     void shell_deallocate( pointer const ptr, size_type const element_capacity ) noexcept { shell().template deallocate<alignment>( reinterpret_cast<typename shell_t::pointer>( ptr ), shell_byte_count( element_capacity ) ); }
     [[ nodiscard ]] pointer shell_grow_to( pointer const ptr, size_type const current_capacity, size_type const target_capacity ) { return reinterpret_cast<pointer>( shell().template grow_to<alignment>( reinterpret_cast<typename shell_t::pointer>( ptr ), shell_byte_count( current_capacity ), shell_byte_count( target_capacity ) ) ); }
     [[ nodiscard ]] pointer shell_shrink_to( pointer const ptr, size_type const current_size, size_type const target_size ) noexcept { return reinterpret_cast<pointer>( shell().template shrink_to<alignment>( reinterpret_cast<typename shell_t::pointer>( ptr ), shell_byte_count( current_size ), shell_byte_count( target_size ) ) ); }
-    [[ nodiscard ]] size_type shell_capacity( pointer const ptr, size_type const requested ) const noexcept { return static_cast<size_type>( shell().size( reinterpret_cast<typename shell_t::const_pointer>( ptr ), static_cast<typename shell_t::size_type>( byte_count( requested ) ) ) / sizeof( value_type ) ); }
+    //! How many elements the allocator says the block can hold.
+    [[ nodiscard ]] size_type usable_capacity( size_type const requested ) const noexcept
+    {
+        if constexpr ( shell_path )
+            return static_cast<size_type>( detail::usable_size<alignment>( shell(), reinterpret_cast<typename shell_t::const_pointer>( p_array_ ), static_cast<typename shell_t::size_type>( byte_count( requested ) ) ) / sizeof( value_type ) );
+        else
+            return static_cast<size_type>( detail::usable_size<alignment>( alloc(), p_array_, requested ) );
+    }
     // A query, so it never throws: a length past max_size() is an expansion
     // this storage cannot get, answered with `false` before the byte conversion
     // would refuse it by throwing. A caller that must have the length then
@@ -387,10 +406,7 @@ public:
         }
         else
         {
-            if constexpr ( shell_path )
-                return empty() ? size_type{} : shell_capacity( p_array_, size_ );
-            else
-                return empty() ? 0 : alloc().size( p_array_, size_ );
+            return empty() ? size_type{} : usable_capacity( size_ );
         }
     }
 
@@ -622,7 +638,7 @@ private:
         {
             // See update_capacity for why the request is a floor.
             capacity_ = std::max<size_type>( requested_capacity, static_cast<size_type>( block.usable_bytes / sizeof( value_type ) ) );
-            BOOST_ASSERT( cache_usable || shell_capacity( p_array_, requested_capacity ) >= requested_capacity );
+            BOOST_ASSERT( cache_usable || usable_capacity( requested_capacity ) >= requested_capacity );
         }
     }
 
@@ -791,15 +807,9 @@ private:
                 // carries it past that type's range (a request at max_size()
                 // over a narrow counter) reads back WRAPPED, i.e. smaller than
                 // the request. Caching that would break capacity() >= size().
-                if constexpr ( shell_path )
-                    capacity_ = std::max<size_type>( requested_capacity, shell_capacity( p_array_, requested_capacity ) );
-                else
-                    capacity_ = std::max<size_type>( requested_capacity, alloc().size( p_array_, requested_capacity ) );
+                capacity_ = std::max<size_type>( requested_capacity, usable_capacity( requested_capacity ) );
             } else {
-                if constexpr ( shell_path )
-                    BOOST_ASSERT( !requested_capacity || ( shell_capacity( p_array_, requested_capacity ) >= requested_capacity ) );
-                else
-                    BOOST_ASSERT( !requested_capacity || ( alloc().size( p_array_, requested_capacity ) >= requested_capacity ) );
+                BOOST_ASSERT( !requested_capacity || ( usable_capacity( requested_capacity ) >= requested_capacity ) );
                 capacity_ = requested_capacity;
             }
         }
