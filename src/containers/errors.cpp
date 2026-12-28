@@ -11,9 +11,9 @@
 ///
 ////////////////////////////////////////////////////////////////////////////////
 //------------------------------------------------------------------------------
-// The out-of-line error functions of the containers and their allocators. This
-// file and src/allocators/memory.cpp are the psi::vm_containers target, so a
-// program can use the containers without compiling any memory mapping code.
+// The out-of-line error functions of the containers and their allocators. They are
+// part of the psi::vm_containers target, so a program can use the containers
+// without compiling any memory mapping code.
 //
 // The file includes only standard headers. A project that includes vm.cmake and
 // attaches psi.vm's dependencies to psi::vm alone can therefore still compile it.

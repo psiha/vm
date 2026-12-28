@@ -299,7 +299,7 @@ A build tree contains psi.vm only once, so the choice holds for the whole projec
 Such a configure:
 
 - downloads only `psiha/build`, `psiha/config_ex`, `psiha/std_fix` and six Boost libraries (`assert`, `config`, `integer`, `sort`, `static_assert`, `type_traits`), and uses only their headers;
-- compiles two source files, `src/allocators/memory.cpp` and `src/containers/errors.cpp`;
+- compiles three source files, `src/allocators/memory.cpp`, `src/containers/errors.cpp` and `src/populate.cpp`;
 - sets no compiler or linker flag, global definition or standard library, so Clang on Linux keeps whichever standard library the project uses. The target itself asks for C++23.
 
 The target also defines the allocation overcommit policy macros, unless the project uses the build options of `psiha/build`, which define them already. Set `PSI_MALLOC_OVERCOMMIT_POLICY` (`Disabled`, `Partial` or `Full`) before adding psi.vm to choose a policy other than the platform's default. A failed allocation throws `std::bad_alloc`, but under `Full` it ends the program with a message.

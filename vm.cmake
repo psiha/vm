@@ -21,8 +21,8 @@
 #       and TypeTraits. The mimalloc, dlmalloc, jemalloc and tcmalloc allocator
 #       adapters additionally need their allocator's library.
 #   psi_vm - err, and the remaining Boost libraries that the mapping code uses.
-# A project that links only psi::vm may attach all of them to psi_vm: the
-# source files of psi_vm_containers need no dependency to compile.
+# A project that links only psi::vm may attach all of them to psi_vm: the source
+# files of psi_vm_containers need no dependency to compile.
 
 if ( NOT PSI_VM_CONTAINERS_ONLY )
     # https://gitlab.kitware.com/cmake/cmake/-/issues/25725
@@ -48,6 +48,7 @@ endif()
 set( vm_containers_sources
     "${CMAKE_CURRENT_LIST_DIR}/src/allocators/memory.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/containers/errors.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/populate.cpp"
 )
 
 add_library( psi_vm_containers STATIC ${vm_containers_sources} )
