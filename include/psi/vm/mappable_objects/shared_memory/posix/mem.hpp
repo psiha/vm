@@ -35,12 +35,6 @@
 #include <sys/posix_shm.h>
 #endif // posix_shm.h
 
-#if __has_include( <sys/memfd.h> )
-// http://man7.org/linux/man-pages/man2/memfd_create.2.html
-#include <sys/memfd.h>
-//MFD_CLOEXEC
-#endif // memfd
-
 #include <climits>
 #include <cstddef>
 #include <cstring>

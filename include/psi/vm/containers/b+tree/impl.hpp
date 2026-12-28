@@ -859,7 +859,7 @@ protected:
     }
 
 #if !( defined( _MSC_VER ) && !defined( __clang__ ) )
-    // ambiguous call w/ VS 17.11, 17.12
+    // ambiguous call (C2668) w/ MSVC 19.52
     void verify( auto const & nd ) const noexcept
     {
         BOOST_ASSERT( std::ranges::is_sorted( nd.keys(), comp() ) );

@@ -418,7 +418,7 @@ private:
     }
 
 public:
-    // MSVC (VS 17.12.3) fails compilation if this is a variable
+    // MSVC (19.52) fails compilation if this is a variable (C2027: vector is still incomplete there)
     static bool consteval noexcept_storage() { return noexcept( std::declval<vector &>().storage_grow_to( size_type( 123 ) ) ); };
 
     // non standard default: default-initialization

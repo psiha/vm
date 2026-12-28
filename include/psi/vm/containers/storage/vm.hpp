@@ -181,7 +181,7 @@ template <typename Header>
 [[ gnu::const ]] auto header_data( std::span<std::byte> const hdr_storage ) noexcept
 {
     auto const in_alignment{ header_info::minimal_subheader_alignment };
-    if constexpr ( alignof( Header ) <= in_alignment ) // even with all the assume hints Clang v18 still cannot eliminate redundant fixups so we have to do it explicitly
+    if constexpr ( alignof( Header ) <= in_alignment ) // GCC 16 keeps the redundant alignment fixups despite std::assume_aligned (Clang 23 removes them), so skip them explicitly
     {
         BOOST_ASSERT( hdr_storage.size() >= __datasizeof( Header ) );
         return std::pair
