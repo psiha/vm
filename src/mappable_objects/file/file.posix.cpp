@@ -103,6 +103,67 @@ std::uint64_t get_allocated_size( file_handle::const_reference const file_handle
     return static_cast<std::uint64_t>( file_info.st_blocks ) * 512; // st_blocks counts 512 byte units on every POSIX
 }
 
+namespace
+{
+    // With ordinary writes, over [from, to). errno has the reason of a failure.
+    [[ maybe_unused ]]
+    bool write_zeros( file_handle::reference const file_handle, std::uint64_t from, std::uint64_t const to ) noexcept
+    {
+        static char zeros[ 64 * 1024 ]; // not const: a constant would take its size in the binary, this takes none (.bss)
+        while ( from < to )
+        {
+            auto const chunk{ std::min<std::uint64_t>( to - from, sizeof( zeros ) ) };
+            auto const written{ ::pwrite( file_handle, zeros, static_cast<std::size_t>( chunk ), static_cast<off_t>( from ) ) };
+            if ( written <= 0 )
+            {
+                if ( ( written < 0 ) && ( errno == EINTR ) )
+                    continue;
+                return false;
+            }
+            from += static_cast<std::uint64_t>( written );
+        }
+        return true;
+    }
+} // anonymous namespace
+
+#if __has_include( <unistd.h> )
+err::fallible_result<void, error> extend_allocated( file_handle::reference const file_handle, std::uint64_t const current_size, std::uint64_t const desired_size ) noexcept
+{
+    BOOST_ASSERT( get_size( file_handle ) == current_size );
+    if ( desired_size <= current_size )
+        return err::success;
+    int code;
+#if defined( __APPLE__ )
+    // The file can have storage past its end already, from the rounding of an
+    // earlier call: only what is missing is asked for. F_PEOFPOSMODE counts
+    // from the end of that storage.
+    auto const allocated{ get_allocated_size( file_handle ) };
+    if ( allocated < desired_size )
+    {
+        ::fstore_t request{ .fst_flags = F_ALLOCATEALL, .fst_posmode = F_PEOFPOSMODE, .fst_offset = 0, .fst_length = static_cast<off_t>( desired_size - std::max( current_size, allocated ) ), .fst_bytesalloc = 0 };
+        code = ( ::fcntl( file_handle, F_PREALLOCATE, &request ) == -1 ) ? errno : 0;
+    }
+    else
+    {
+        code = 0;
+    }
+    if ( code == 0 ) [[ likely ]]
+        return set_size( file_handle, desired_size );
+#else
+    do { code = ::posix_fallocate( file_handle, static_cast<off_t>( current_size ), static_cast<off_t>( desired_size - current_size ) ); } while ( code == EINTR );
+    if ( code == 0 ) [[ likely ]]
+        return err::success;
+#endif
+    if ( ( code == ENOTSUP ) || ( code == EINVAL ) ) // not supported by the filesystem
+    {
+        if ( write_zeros( file_handle, current_size, desired_size ) )
+            return err::success;
+        return error{};
+    }
+    return error{ code };
+}
+#endif // POSIX impl level
+
 bool punch_hole( file_handle::reference const file_handle, std::uint64_t const offset, std::uint64_t length ) noexcept
 {
     auto const size{ get_size( file_handle ) };
@@ -122,27 +183,13 @@ bool punch_hole( file_handle::reference const file_handle, std::uint64_t const o
     auto const first{ ( offset + block - 1 ) / block * block }; // align_up
     auto const last { end / block * block                    }; // align_down
 
-    auto const zero = [ & ]( std::uint64_t from, std::uint64_t const to ) noexcept
-    {
-        char const zeros[ 4096 ]{};
-        while ( from < to )
-        {
-            auto const chunk{ std::min<std::uint64_t>( to - from, sizeof( zeros ) ) };
-            auto const written{ ::pwrite( file_handle, zeros, static_cast<std::size_t>( chunk ), static_cast<off_t>( from ) ) };
-            if ( written <= 0 )
-                return false;
-            from += static_cast<std::uint64_t>( written );
-        }
-        return true;
-    };
-
     if ( first >= last ) // no whole block inside the range
-        return zero( offset, end );
+        return write_zeros( file_handle, offset, end );
     // Punch first: a filesystem without support must leave the file unchanged.
     fpunchhole_t hole{ .fp_flags = 0, .reserved = 0, .fp_offset = static_cast<off_t>( first ), .fp_length = static_cast<off_t>( last - first ) };
     if ( ::fcntl( file_handle, F_PUNCHHOLE, &hole ) != 0 )
         return false;
-    return zero( offset, first ) && zero( last, end );
+    return write_zeros( file_handle, offset, first ) && write_zeros( file_handle, last, end );
 #else
     return false;
 #endif
@@ -190,6 +237,15 @@ err::fallible_result<void, error> set_size( mapping & mapping, std::size_t const
         return err::success;
     }
     auto result{ set_size( mapping.underlying_file(), desired_size )() };
+    if ( result )
+        mapping.maximum_size = align_up( desired_size, reserve_granularity );
+    return result;
+}
+err::fallible_result<void, error> extend_allocated( mapping & mapping, std::size_t const current_size, std::size_t const desired_size ) noexcept
+{
+    if ( mapping.is_anonymous() )
+        return set_size( mapping, desired_size );
+    auto result{ extend_allocated( mapping.underlying_file(), current_size, desired_size )() };
     if ( result )
         mapping.maximum_size = align_up( desired_size, reserve_granularity );
     return result;

@@ -103,7 +103,11 @@ struct [[ clang::trivial_abi ]] mapping
 #endif
 
 std::uint64_t                         get_size( mapping::const_handle             ) noexcept;
+// Windows makes no section of an empty file: a file mapping of size zero has the
+// file only, and gets its section when it grows.
 err::fallible_result<void, nt::error> set_size( mapping &, std::uint64_t new_size ) noexcept;
+// That allocates storage for the bytes it adds, unless the file is sparse.
+inline err::fallible_result<void, nt::error> extend_allocated( mapping & target, [[ maybe_unused ]] std::uint64_t const current_size, std::uint64_t const desired_size ) noexcept { return set_size( target, desired_size ); }
 
 //------------------------------------------------------------------------------
 } // namespace win32

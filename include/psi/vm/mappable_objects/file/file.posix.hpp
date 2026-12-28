@@ -56,11 +56,25 @@ bool delete_file( wchar_t const * path ) noexcept;
 
 
 #if __has_include( <unistd.h> )
-err::fallible_result<void, error> set_size( file_handle::reference      , std::uint64_t desired_size ) noexcept;
+err::fallible_result<void, error>         set_size( file_handle::reference      ,                             std::uint64_t desired_size ) noexcept;
+// Makes a file of current_size bytes longer and allocates storage for the bytes
+// it adds, which read back as zeros: a full disk is an error of this call.
+// set_size() leaves a hole instead, and a store into a mapping of the hole
+// raises SIGBUS when the disk is full by then. A failure can leave the file
+// longer than it was.
+// A filesystem that writes changed data to a new place (btrfs, APFS; xfs for
+// blocks shared with a copy of the file) can still run out of space when the
+// allocated bytes are written.
+//
+// Platform notes:
+// - macOS: fcntl( F_PREALLOCATE ) and ftruncate();
+// - elsewhere: posix_fallocate();
+// - filesystems without support for these: zeros are written.
+err::fallible_result<void, error> extend_allocated( file_handle::reference      , std::uint64_t current_size, std::uint64_t desired_size ) noexcept;
 #endif // POSIX impl level
-std::uint64_t                     get_size( file_handle::const_reference                             ) noexcept;
+std::uint64_t                             get_size( file_handle::const_reference                                                         ) noexcept;
 // The bytes the filesystem has allocated to the file (st_blocks): less than get_size() when the file has holes.
-std::uint64_t           get_allocated_size( file_handle::const_reference                             ) noexcept;
+std::uint64_t                   get_allocated_size( file_handle::const_reference                                                         ) noexcept;
 
 // Extending a file with set_size() already leaves a hole wherever the
 // filesystem supports them, so there is nothing to mark (see the Win32

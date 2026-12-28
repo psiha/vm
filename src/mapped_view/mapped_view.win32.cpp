@@ -118,10 +118,7 @@ windows_mmap
     }
     else
     {
-#   ifndef NDEBUG
         ::SetLastError( ::RtlNtStatusToDosError( success ) );
-#   endif
-        BOOST_ASSUME( sz          == actual_size      );
         BOOST_ASSUME( view_startv == desired_position );
         // A placement at a fixed address fails with CONFLICTING_ADDRESSES when
         // that address is taken. A map with no preferred address can fail for
@@ -295,6 +292,11 @@ fallible_result<void> flush_blocking( mapped_span const range, file_handle::cons
     // cannot span a mapping that has been grown in place.
     if ( !flush_per_view( range, &flush_view_of_file ) ) [[ unlikely ]]
         return error{};
+    return flush_blocking( source_file );
+}
+
+fallible_result<void> flush_blocking( file_handle::const_reference const file ) noexcept
+{
     // https://devblogs.microsoft.com/oldnewthing/20100909-00/?p=12913 Flushing your performance down the drain, that is
     // FLUSH_FLAGS_FILE_DATA_SYNC_ONLY is the exact analogue of what the POSIX
     // side of this function already asks for: the data plus only the metadata
@@ -307,7 +309,7 @@ fallible_result<void> flush_blocking( mapped_span const range, file_handle::cons
     // is what skipping that flush actually looks like).
     // The FLUSH_FLAGS_* macros must be spelled unqualified - see nt.hpp.
     ::IO_STATUS_BLOCK iosb;
-    auto const status{ nt::NtFlushBuffersFileEx( source_file.value, FLUSH_FLAGS_FILE_DATA_SYNC_ONLY, nullptr, 0, &iosb ) };
+    auto const status{ nt::NtFlushBuffersFileEx( file.value, FLUSH_FLAGS_FILE_DATA_SYNC_ONLY, nullptr, 0, &iosb ) };
     if ( status != nt::STATUS_SUCCESS ) [[ unlikely ]]
     {
         ::SetLastError( ::RtlNtStatusToDosError( status ) );

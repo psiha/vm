@@ -47,24 +47,51 @@ namespace impl::create_mapping_impl
     extern std::size_t const max_anonymous_pf_mapping_size;
 }
 
+namespace
+{
+    // The last Win32 error as an NTSTATUS (what NTSTATUS_FROM_WIN32 makes):
+    // RtlNtStatusToDosError() gives it back.
+    nt::error last_error_status() noexcept { return static_cast<nt::error>( 0xC007'0000 | ( err::last_win32_error::get() & 0xFFFF ) ); }
+} // anonymous namespace
+
 err::fallible_result<void, nt::error> set_size( mapping & the_mapping, std::uint64_t const new_size ) noexcept
 {
     using namespace nt;
 
     if ( the_mapping.is_file_based() )
     {
-        LARGE_INTEGER ntsz{ .QuadPart = static_cast<LONGLONG>( new_size ) };
-        auto const result{ NtExtendSection( the_mapping.get(), &ntsz ) };
-        if ( !NT_SUCCESS( result ) ) [[ unlikely ]]
-            return result;
-
-        BOOST_ASSERT( ntsz.QuadPart >= static_cast<LONGLONG>( new_size ) );
-        if ( ntsz.QuadPart > static_cast<LONGLONG>( new_size ) ) [[ unlikely ]]
+        win32::handle & mapping_handle{ the_mapping };
+        auto const make_section
         {
-            // NtExtendSection does not support downsizing - can at least be used as a size getter (avoid get_size call)
-            BOOST_ASSERT( ntsz.QuadPart == static_cast<LONGLONG>( get_size( the_mapping ) ) );
+            [ & ]( std::uint64_t const size ) noexcept
+            {
+                mapping_handle.reset( impl::create_mapping_impl::map_file( the_mapping.underlying_file(), the_mapping.ap, the_mapping.view_mapping_flags.page_protection, size ) );
+                return static_cast<bool>( the_mapping );
+            }
+        };
+        // Without a section the file is an empty one, or one whose section could
+        // not be made again below.
+        auto const current_size{ the_mapping ? get_size( the_mapping ) : get_size( the_mapping.underlying_file() ) };
+        if ( current_size <= new_size ) [[ likely ]]
+        {
+            if ( the_mapping )
+            {
+                LARGE_INTEGER ntsz{ .QuadPart = static_cast<LONGLONG>( new_size ) };
+                auto const result{ NtExtendSection( the_mapping.get(), &ntsz ) };
+                if ( !NT_SUCCESS( result ) ) [[ unlikely ]]
+                    return result;
+                BOOST_ASSERT( ntsz.QuadPart >= static_cast<LONGLONG>( new_size ) );
+            }
+            else
+            if ( new_size && !make_section( new_size ) ) [[ unlikely ]] // (which extends the file)
+                return last_error_status();
+        }
+        else
+        {
+            // NtExtendSection does not support downsizing: it can report success
+            // for a size below the present one and change that of the section
+            // only, not that of the file.
             auto const underlying_file{ the_mapping.underlying_file() };
-            win32::handle & mapping_handle{ the_mapping };
             mapping_handle.close(); // the file cannot get shorter while a section of it is open
             auto const file_resize_result{ set_size( underlying_file, new_size )() };
             // Windows refuses to make a file shorter while any process still
@@ -72,12 +99,11 @@ err::fallible_result<void, nt::error> set_size( mapping & the_mapping, std::uint
             // the handles it was made through. The section is then made again
             // at the length the file kept, so the mapping stays usable.
             auto const resized     { file_resize_result.succeeded() };
-            auto const section_size{ resized ? new_size : static_cast<std::uint64_t>( ntsz.QuadPart ) };
-            mapping_handle.reset( impl::create_mapping_impl::map_file( underlying_file, the_mapping.ap, the_mapping.view_mapping_flags.page_protection, section_size ) );
-            if ( !the_mapping ) [[ unlikely ]]
-                return nt::error/*...mrmlj...*/( err::last_win32_error::get() );
+            auto const section_size{ resized ? new_size : current_size };
+            if ( section_size && !make_section( section_size ) ) [[ unlikely ]]
+                return last_error_status();
             if ( !resized ) [[ unlikely ]]
-                return nt::error/*...mrmlj...*/( file_resize_result.error().value ); // TODO fully move to NativeNT API https://cpp.hotexamples.com/examples/-/-/NtSetInformationFile/cpp-ntsetinformationfile-function-examples.html
+                return nt::error/*...mrmlj...*/( 0xC007'0000 | file_resize_result.error().value ); // TODO fully move to NativeNT API https://cpp.hotexamples.com/examples/-/-/NtSetInformationFile/cpp-ntsetinformationfile-function-examples.html
         }
     }
     else

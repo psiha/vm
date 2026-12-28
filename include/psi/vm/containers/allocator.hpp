@@ -13,10 +13,7 @@
 //------------------------------------------------------------------------------
 #pragma once
 
-#include "../mapping/mapping.hpp"
-#include "../mapped_view/mapped_view.hpp"
-#include "../mappable_objects/file/file.hpp"
-#include "../mappable_objects/file/utility.hpp"
+#include "../mapped_view/resizable_mapping.hpp"
 #include "../allocators/allocator_base.hpp" // detail::throw_bad_alloc
 
 #include <cstdint>
@@ -27,86 +24,29 @@ namespace psi::vm
 {
 //------------------------------------------------------------------------------
 
-class allocator_backing_mapping
+// The storage of an allocator<>: a resizable_mapping whose resizing reports only
+// whether it succeeded, which is all the allocator needs.
+class allocator_backing_mapping : public resizable_mapping
 {
 public:
-    constexpr allocator_backing_mapping() = default;
+    err::fallible_result<std::size_t, error> open( auto const * const file_name ) noexcept
+    {
+        if ( auto const opened{ resizable_mapping::open( file_name )() }; !opened )
+            return opened.error();
+        return std::size_t{ mapped_size() };
+    }
 
-    err::fallible_result<std::size_t, error> open( auto const * const file_name ) noexcept { return open( create_file( file_name, create_rw_file_flags() ) ); }
-
-    auto data() const noexcept { return view_.data(); }
-
-    [[ gnu::pure ]] auto        size() const noexcept { return get_size( mapping_ ); }
-    [[ gnu::pure ]] auto mapped_size() const noexcept { return view_.size(); }
+    [[ gnu::pure ]] auto size() const noexcept { return storage_size(); }
 
     mapped_span::pointer initial_allocation( std::size_t const sz ) noexcept
     {
-        BOOST_ASSERT_MSG( view_.empty()     , "First allocation already performed" );
-#   if 0
-        BOOST_ASSERT_MSG( this->size() == sz, "Persistent-file-backed-allocator hack: assuming first allocation to be for the entire file" );
-
-        auto maybe_view{ view_.map( mapping_, 0, sz ).as_result_or_error() };
-        if ( !maybe_view )
-            return nullptr;
-        view_ = std::move( *maybe_view );
-        return view_.data();
-#   else
-        if ( expand( sz ) )
-            return view_.data();
-        else
-            return nullptr;
-#   endif
+        BOOST_ASSERT_MSG( view_.empty(), "First allocation already performed" );
+        return expand( sz ) ? data() : nullptr;
     }
 
-    bool expand( std::size_t const target_size ) noexcept
-    {
-        auto const success{ set_size( mapping_, target_size )().succeeded() };
-        return success && view_.expand
-        (
-            target_size, mapping_
-        )().succeeded();
-    }
+    bool expand( std::size_t const target_size ) noexcept { return resizable_mapping::expand( target_size )().succeeded(); }
 
-    void shrink( std::size_t const target_size ) noexcept
-    {
-        set_size( mapping_, target_size )().assume_succeeded();
-        view_.shrink( target_size );
-    }
-
-    void unmap() noexcept { view_.unmap(); }
-
-private:
-    err::fallible_result<std::size_t, error> open( file_handle && file ) noexcept
-    {
-        if ( !file )
-            return error{};
-        auto const file_size{ get_size( file ) };
-        BOOST_ASSERT_MSG( file_size <= std::numeric_limits<std::size_t>::max(), "Pagging file larger than address space!?" );
-        auto const existing_size{ static_cast<std::size_t>( file_size ) };
-
-        using ap    = flags::access_privileges;
-        using flags = flags::mapping;
-        mapping_ = create_mapping
-        (
-            std::move( file ),
-            ap::object{ ap::readwrite },
-            ap::child_process::does_not_inherit,
-            flags::share_mode::shared,
-            existing_size
-        );
-        if ( !mapping_ )
-            return error{};
-
-        view_ = extendable_mapped_view::map( mapping_, 0, existing_size );
-        if ( !view_.data() )
-            return error{};
-
-        return std::size_t{ existing_size };
-    }
-
-private:
-    mapping                mapping_;
-    extendable_mapped_view view_   ;
+    void shrink( std::size_t const target_size ) noexcept { resizable_mapping::shrink( target_size )().assume_succeeded(); }
 }; // allocator_backing_mapping
 
 // WiP/toy attempt to provide an "extended STL-compatible allocator that

@@ -183,7 +183,11 @@ namespace impl
                     file
                 )
             };
-            BOOST_VERIFY( NT_SUCCESS( nt_result ) ); // TODO SetLastError until fully switching to NTAPI
+            if ( !NT_SUCCESS( nt_result ) ) [[ unlikely ]] // a full disk, or an empty file and no size to give it
+            {
+                ::SetLastError( ::RtlNtStatusToDosError( nt_result ) );
+                return handle_traits::invalid_value;
+            }
             return handle;
         }
         HANDLE map_file( file_handle::reference const file, desired_access_t const ap, flags::flags_t const page_protection ) noexcept { return map_file( file, ap, page_protection, 0 ); }
