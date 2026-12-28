@@ -62,10 +62,14 @@ namespace detail
         return crt_alloc_size( address );
     }
 
+    // On functions that can throw, noalias (BOOST_RESTRICTED_FUNCTION_L1) reaches cl only: clang derives nounwind from it.
+    // With the body of such a function in another file, cl 19.52 /O2 dropped a store that its caller made before the call,
+    // and the handler of the exception that the call threw saw the old value. Microsoft's documentation of noalias says
+    // nothing about exceptions, so the bodies stay in this header.
     // From GCC docs: realloc-like functions have this property (malloc/restrict) as long as the old pointer is never referred to (including comparing it to the new pointer) after the function returns a non-NULL value.
     PSI_COLD [[ gnu::malloc ]]
 #ifdef _MSC_VER
-    __declspec( restrict, noalias )
+    __declspec( restrict ) BOOST_ATTRIBUTES( BOOST_RESTRICTED_FUNCTION_L1 )
 #endif
     inline void * crt_realloc( void * const existing_allocation_address, std::size_t const new_size )
     {
@@ -77,7 +81,7 @@ namespace detail
 
     PSI_COLD [[ using gnu: assume_aligned( guaranteed_alignment ), malloc ]]
 #ifdef _MSC_VER
-    __declspec( noalias, restrict )
+    __declspec( restrict ) BOOST_ATTRIBUTES( BOOST_RESTRICTED_FUNCTION_L1 )
 #endif
     inline void * crt_aligned_realloc( void * const existing_allocation_address, std::size_t const existing_allocation_size, std::size_t const new_size, std::uint8_t const alignment )
     {
@@ -120,7 +124,7 @@ namespace detail
     template <std::uint8_t alignment>
     [[ using gnu: assume_aligned( alignment ), malloc ]]
 #ifdef _MSC_VER
-    __declspec( noalias, restrict )
+    __declspec( restrict ) BOOST_ATTRIBUTES( BOOST_RESTRICTED_FUNCTION_L1 )
 #endif
     void * crt_realloc( void * const existing_allocation_address, std::size_t const existing_allocation_size, std::size_t const new_size )
     {
@@ -174,7 +178,7 @@ struct crt_allocator
     [[ nodiscard ]]
     PSI_COLD [[ using gnu: assume_aligned( alignment ), malloc, returns_nonnull ]]
 #ifdef _MSC_VER
-    __declspec( restrict, noalias )
+    __declspec( restrict ) BOOST_ATTRIBUTES( BOOST_RESTRICTED_FUNCTION_L1 )
 #endif
     static pointer allocate( size_type const count, [[ maybe_unused ]] void const * const hint = nullptr )
     {

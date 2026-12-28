@@ -95,14 +95,12 @@ namespace detail
     template <typename T>
     inline constexpr std::uint8_t safe_alignof_v{ alignof( std::conditional_t<( requires { sizeof( T ); } ), T, std::max_align_t> ) };
 
+    // Reports a failed allocation. The Full overcommit policy lets callers be
+    // noexcept, so there it ends the program with a message instead of throwing.
 #if PSI_MALLOC_OVERCOMMIT != PSI_OVERCOMMIT_Full
     [[ noreturn ]] PSI_COLD void throw_bad_alloc();
 #else
-    [[ noreturn ]] PSI_COLD inline void throw_bad_alloc() noexcept
-    {
-        BOOST_ASSERT_MSG( false, "Unexpected allocation failure" );
-        std::unreachable();
-    }
+    [[ noreturn ]] PSI_COLD void throw_bad_alloc() noexcept;
 #endif
 
     // An allocation_command without nothrow_allocation could not expand or

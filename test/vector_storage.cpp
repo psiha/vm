@@ -113,6 +113,26 @@ TEST( vector_storage, an_over_aligned_block_of_a_typed_allocator_answers_for_its
     over_aligned_with_a_typed_allocator<false>();
 }
 
+TEST( vector_storage, a_failed_allocation_never_returns )
+{
+    std::size_t volatile const no_memory_has{ std::numeric_limits<std::size_t>::max() / 2 };
+    auto const failing_calls{ []( auto allocator, std::size_t const size )
+    {
+        auto * const block{ allocator.allocate( 16 ) };
+        void * volatile result; // a call whose result is not used can be compiled away
+#   if PSI_MALLOC_OVERCOMMIT == PSI_OVERCOMMIT_Full
+        EXPECT_DEATH( result = allocator.allocate( size ), "out of memory" );
+        EXPECT_DEATH( result = allocator.grow_to( block, 16, size ), "out of memory" );
+#   else
+        EXPECT_THROW( result = allocator.allocate( size ), std::bad_alloc );
+        EXPECT_THROW( result = allocator.grow_to( block, 16, size ), std::bad_alloc );
+#   endif
+        allocator.deallocate( block, 16 );
+    } };
+    failing_calls( default_allocator<std::byte>{}, no_memory_has );
+    failing_calls( crt_allocator    <std::byte>{}, no_memory_has );
+}
+
 TEST( vector_storage, heap_storage_grow )
 {
     using storage = heap_storage<std::uint32_t>;

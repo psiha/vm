@@ -22,6 +22,8 @@
 // do: with no declaration in sight, the Microsoft ABI puts even a parameter's top
 // level const into the symbol name.
 //------------------------------------------------------------------------------
+#include <cstdio>
+#include <cstdlib>
 #include <new>
 #include <stdexcept>
 
@@ -48,6 +50,12 @@ namespace psi::vm::detail
 #   else
     throw std::bad_alloc{};
 #   endif
+}
+#else
+[[ noreturn ]] PSI_VM_COLD void throw_bad_alloc() noexcept
+{
+    std::fputs( "psi::vm: out of memory\n", stderr );
+    std::abort();
 }
 #endif
 // This one does not depend on the overcommit policy: a failed in place command is
