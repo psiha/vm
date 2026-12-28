@@ -3,7 +3,9 @@
 /// them: threads read a value that the first of them builds.
 ///
 /// The tests with several threads prove little without ThreadSanitizer: build
-/// with -fsanitize=thread to have a wrong order of the writes reported.
+/// with -fsanitize=thread to have a wrong order of the writes reported. The
+/// workflow's ThreadSanitizer job selects them by `ordered_assign` in their
+/// names.
 ////////////////////////////////////////////////////////////////////////////////
 //------------------------------------------------------------------------------
 #include <psi/vm/allocators/crt.hpp>

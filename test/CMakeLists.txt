@@ -149,6 +149,8 @@ set_target_properties(
 PSI_target_fix_debug_symbols_for_osx_lto( vm_unit_tests )
 
 add_test( "vm_unit_tests" vm_unit_tests )
+# GoogleTest succeeds when a filter (GTEST_FILTER) selects no test.
+set_tests_properties( vm_unit_tests PROPERTIES FAIL_REGULAR_EXPRESSION "Running 0 tests" )
 
 # The lifetime annotations of attributed_span, sorted_range and sorted_view: a
 # compile, not a test to run - clang's -verify fails it when a line that

@@ -30,6 +30,9 @@ jobs:
           - { build_type: Release, config: { os: ubuntu-latest, name: Clang file users,       cc: clang, cxx: clang++, gen: '-G Ninja', options: '-DPSI_VM_FILE_USERS=ON' } }
           - { build_type: Release, config: { os: windows-2025,  name: Clang-CL file users,    cc: msvc,  cxx: msvc,    gen: '-T ClangCL', options: '-DPSI_VM_FILE_USERS=ON' } }
           - { build_type: Release, config: { os: macos-26,      name: Apple-Clang file users, cc: clang, cxx: clang++, gen: '-G Ninja', options: '-DPSI_VM_FILE_USERS=ON' } }
+          # ThreadSanitizer, for the tests of values that are filled under
+          # readers only: no other job reports a wrong order of their writes.
+          - { build_type: Debug, config: { os: ubuntu-latest, name: Clang thread sanitizer, cc: clang, cxx: clang++, gen: '-G Ninja', options: '-DCMAKE_C_FLAGS=-fsanitize=thread -DCMAKE_CXX_FLAGS=-fsanitize=thread', tests: '*ordered_assign*' } }
 
     steps:
     - uses: actions/checkout@v4
@@ -50,7 +53,7 @@ jobs:
         git --version
 
     - name: Install LLVM/Clang
-      if: matrix.config.name == 'Clang' || matrix.config.name == 'Clang file users'
+      if: matrix.config.name == 'Clang' || matrix.config.name == 'Clang file users' || matrix.config.name == 'Clang thread sanitizer'
       # https://apt.llvm.org
       env:
         LLVM_MAJOR: 23
@@ -105,6 +108,7 @@ jobs:
       env:
         # https://github.com/actions/runner-images/issues/8891
         ASAN_WIN_CONTINUE_ON_INTERCEPTION_FAILURE: 1
+        GTEST_FILTER: ${{ matrix.config.tests || '*' }}
       run: >
         cd ${{ steps.strings.outputs.build-output-dir }}/test &&
         ctest --progress --extra-verbose --output-on-failure --build-config ${{ matrix.build_type }}
