@@ -267,7 +267,7 @@ namespace key_sort_detail
     // Whether a sort of a contiguous range of keys is the sort of the unsigned
     // integers of the keys' size (see sort_key), in one of the two orders of
     // those integers, with the branchless partition (the one the worker has):
-    // then it is handed to the one worker per key width
+    // then it is handed to the one worker per order and key width
     // (sort_key_workers.hpp) instead of stamping a pdqsort for each key type.
     // A class key that does not state is_branchless keeps the branching
     // partition (see branchless_by_default) and with it its own instantiation.
@@ -307,12 +307,13 @@ namespace key_sort_detail
 /// A contiguous range of keys that sort as unsigned integers (sort_key), sorted
 /// ascending or descending by the keys themselves (std::less or std::greater,
 /// spelled with or without the key type, or their std::ranges forms), is
-/// sorted by the one worker per key width that sort_keys uses, whatever the key
-/// type, when it is partitioned branchlessly (a scalar key by default, a class
-/// key that states is_branchless, or any when sort_partitioning::branchless is
-/// asked for); a class key that does not state it keeps the branching partition
-/// and its own sort. Descending, the worker sorts the complemented keys, which
-/// costs two passes over them: measurable only on short ranges.
+/// sorted by the one worker per order and key width that sort_keys uses,
+/// whatever the key type, when it is partitioned branchlessly (a scalar key by
+/// default, a class key that states is_branchless, or any when
+/// sort_partitioning::branchless is asked for); a class key that does not state
+/// it keeps the branching partition and its own sort. Such a sort only reads
+/// keys that are in the order already, as sort_keys does; every other sort may
+/// write to them even then.
 template <comparator_erasure Erasure = comparator_erasure::never, sort_partitioning Partitioning = sort_partitioning::automatic, std::random_access_iterator It, typename Comparator = std::ranges::less, typename Projection = std::identity>
 constexpr void sort( It const first, It const last, Comparator const & __restrict comp = {}, [[ maybe_unused ]] Projection const & proj = {} ) noexcept
 {

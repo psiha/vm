@@ -1,8 +1,9 @@
 ////////////////////////////////////////////////////////////////////////////////
-/// The one out-of-line worker per (algorithm, key width) that sorts keys which
-/// order as unsigned integers, and the concepts that say which keys those are
-/// (sort_key, key_order). Shared by sort() (sort.hpp), which hands such keys to
-/// it whatever their type, and the sort_keys family (sort_keys.hpp).
+/// The one out-of-line worker per (algorithm, order, key width) that sorts keys
+/// which order as unsigned integers, and the concepts that say which keys and
+/// orders those are (sort_key, key_order). Shared by sort() (sort.hpp), which
+/// hands such keys to it whatever their type, and the sort_keys family
+/// (sort_keys.hpp).
 ///
 /// Copyright (c) Domagoj Saric.
 ///
@@ -125,11 +126,13 @@ concept sort_key =
 /// where it names the comparator of std::sort, without spelling out the
 /// algorithm (and argsort's index type) ahead of it.
 ///
-/// Descending, the complement of each key's unsigned reading is sorted
-/// ascending: the keys are complemented on the way to the worker and back on
-/// the way out - one xor per key each way - so both orders share the one
-/// worker per (algorithm, key width), and a program that sorts only ascending
-/// carries no trace of the descending order.
+/// Each order has its own worker per (algorithm, key width), so a program
+/// carries only the code of the orders it uses.
+///
+/// Keys that are in the order already are only read, whatever their type, width
+/// and number: other threads may read them during the sort, and read-only memory
+/// may hold them. For a sort that also removes repeated keys (sort_unique_keys)
+/// this holds when there are none to remove.
 template <typename Order>
 concept key_order =
     std::same_as<Order, std::less<>> || std::same_as<Order, std::ranges::less> ||
@@ -140,8 +143,15 @@ namespace key_sort_detail
     template <key_order Order>
     bool constexpr is_descending{ std::same_as<Order, std::greater<>> || std::same_as<Order, std::ranges::greater> };
 
-    // The mask xor-ed into a key's unsigned reading to sort it in the Order:
-    // no bits ascending, all bits descending.
+    // The comparator of the workers in the Order: one type per order, however
+    // the caller spelled it, so that both spellings share a worker.
+    template <key_order Order>
+    using worker_order = std::conditional_t<is_descending<Order>, std::greater<>, std::less<>>;
+
+    // The mask that, xor-ed into a copy of a key's unsigned reading, makes the
+    // copy order ascending as the key does in the Order: no bits ascending, all
+    // bits descending. For copies only (argsort's scratch storage, a radix
+    // digit), never for the caller's keys.
     template <key_order Order, std::unsigned_integral U>
     U constexpr order_mask{ is_descending<Order> ? static_cast<U>( ~U{ 0 } ) : U{ 0 } };
 
@@ -154,11 +164,12 @@ namespace key_sort_detail
     template <key_sort_algo Algo>
     bool constexpr key_sort_nothrow{ Algo == key_sort_algo::pdq || allocation_nothrow };
 
-    // How an algorithm sorts a range of unsigned integers. pdq is defined
-    // here and radix in psi/vm/sort_keys_radix.hpp; an algorithm whose
+    // How an algorithm sorts a range of unsigned integers in the Order. pdq is
+    // defined here and radix in psi/vm/sort_keys_radix.hpp; an algorithm whose
     // definition has not been included stops the build here. Each sort() is
     // inlined into the worker that calls it, which stays the one out-of-line
-    // body per (algorithm, key width), and leaves noexcept to that worker.
+    // body per (algorithm, order, key width), and leaves noexcept to that
+    // worker.
     template <key_sort_algo Algo>
     struct algorithm
     {
@@ -168,10 +179,8 @@ namespace key_sort_detail
     template <>
     struct algorithm<key_sort_algo::pdq>
     {
-        // U is the order-preserving image of the key, so U's natural order is
-        // the key order (the complemented image, for a descending sort).
-        template <std::unsigned_integral U>
-        [[ gnu::always_inline ]] static void sort( U * const first, U * const last ) { PSI_VM_PDQSORT_BRANCHLESS( first, last, std::less<U>{} ); }
+        template <key_order Order, std::unsigned_integral U>
+        [[ gnu::always_inline ]] static void sort( U * const first, U * const last ) { PSI_VM_PDQSORT_BRANCHLESS( first, last, Order{} ); }
     };
 
     // Ends the lifetime of the n objects at p and starts that of n objects of
@@ -189,8 +198,9 @@ namespace key_sort_detail
     // A memmove onto itself changes no byte; GCC 16 deletes the call even
     // without optimisation and clang 22 whenever it optimises, but cl 19.51
     // keeps it, so where cl takes the memmove path, and in an unoptimised
-    // clang build, each sort copies the keys in place on the way to the worker
-    // and again on the way back.
+    // clang build, each sort that is not done after the check for order (see
+    // sort_as_uints) copies the keys in place on the way to the worker and again
+    // on the way back.
     template <typename To>
     [[ nodiscard ]] To * reuse_storage_as( void * const p, std::size_t const n ) noexcept
     {
@@ -201,70 +211,74 @@ namespace key_sort_detail
 #endif
     }
 
-    // The one out-of-line body per (algorithm, key width): sorts, and with
-    // unique also moves the first of each run of equal keys to the front,
+    // Whether the size (at least one) integers of type U whose bytes are at keys
+    // are in the Order, and with unique also without equal neighbours. The
+    // storage may hold keys of another type: their bytes are copied out, so
+    // nothing is written and no object is created in it. One out-of-line body
+    // per (order, key width).
+    template <key_order Order, std::unsigned_integral U>
+    [[ nodiscard, gnu::noinline, gnu::sysv_abi, gnu::pure ]]
+    bool are_in_order( void const * const keys, std::size_t const size, bool const unique ) noexcept
+    {
+        auto const key_at{ [ keys ]( std::size_t const i ) noexcept
+        {
+            U key;
+            std::memcpy( &key, static_cast<std::byte const *>( keys ) + i * sizeof( U ), sizeof( key ) );
+            return key;
+        } };
+        auto previous{ key_at( 0 ) };
+        for ( std::size_t i{ 1 }; i < size; ++i )
+        {
+            auto const key{ key_at( i ) };
+            if ( Order{}( key, previous ) || ( unique && key == previous ) )
+                return false;
+            previous = key;
+        }
+        return true;
+    }
+
+    // The one out-of-line body per (algorithm, order, key width): sorts, and
+    // with unique also moves the first of each run of equal keys to the front,
     // returning how many keys it keeps. Deduplication is a runtime argument
     // rather than a template one so that it costs no second instantiation of
-    // the sort.
-    template <key_sort_algo Algo, std::unsigned_integral U>
+    // the sort. It may write to keys that are in order already: pdqsort moves
+    // its pivots also then, from 24 keys on.
+    template <key_sort_algo Algo, key_order Order = std::less<>, std::unsigned_integral U>
     [[ gnu::noinline, gnu::sysv_abi ]]
     std::size_t sort_uints( std::span<U> const keys, bool const unique ) noexcept( key_sort_nothrow<Algo> )
     {
         auto * const first{ keys.data() };
         auto * const last { keys.data() + keys.size() };
-        algorithm<Algo>::sort( first, last );
+        algorithm<Algo>::template sort<Order>( first, last );
         if ( !unique )
             return keys.size();
         return static_cast<std::size_t>( std::unique( first, last ) - first );
     }
 
-    // Complements the integers when it is made and again when it is
-    // destroyed: all of them, the ones past the kept count too, and however
-    // the sort ends (radix can end it by throwing).
-    template <std::unsigned_integral U>
-    struct complementer
-    {
-        std::span<U> const uints;
-
-        explicit complementer( std::span<U> const uints_ ) noexcept : uints{ uints_ } { complement(); }
-        ~complementer() noexcept { complement(); }
-        complementer( complementer const & ) = delete;
-
-        void complement() const noexcept { std::ranges::transform( uints, uints.begin(), std::bit_not<U>{} ); }
-    };
-
-    // The worker in the Order: descending, it sorts the complemented integers
-    // (see key_order).
-    template <key_sort_algo Algo, key_order Order, std::unsigned_integral U>
-    std::size_t sort_uints_in( std::span<U> const uints, bool const unique ) noexcept( key_sort_nothrow<Algo> )
-    {
-        if constexpr ( is_descending<Order> )
-        {
-            complementer<U> const complemented{ uints };
-            return sort_uints<Algo>( uints, unique );
-        }
-        else
-        {
-            return sort_uints<Algo>( uints, unique );
-        }
-    }
-
+    // Sorts the keys as the unsigned integers of their size. Whether there is
+    // anything to do is found out before the storage is handed to the worker:
+    // the hand-over can write to it too (see reuse_storage_as). On keys that are
+    // not in order the check ends at the first one out of place.
     template <key_sort_algo Algo, key_order Order, sort_key T>
     std::size_t sort_as_uints( std::span<T> const keys, bool const unique ) noexcept( key_sort_nothrow<Algo> )
     {
         using uint_t = key_uint_t<T>;
+        using order  = worker_order<Order>;
         if ( keys.size() < 2 )
             return keys.size();
+        auto const in_order{ are_in_order<order, uint_t>( keys.data(), keys.size(), unique ) };
         if constexpr ( std::is_same_v<T, uint_t> )
         {
-            return sort_uints_in<Algo, Order>( keys, unique );
+            return in_order ? keys.size() : sort_uints<Algo, order>( keys, unique );
         }
         else
         {
             auto const kept
             {
-                [ keys, unique ]() noexcept( key_sort_nothrow<Algo> )
+                [ keys, unique, in_order ]() noexcept( key_sort_nothrow<Algo> )
                 {
+                    if ( in_order )
+                        return keys.size();
                     // From here on the storage holds integers, and it has to
                     // hold the caller's keys again however the sort ends -
                     // radix can also end it by throwing, where allocation can
@@ -278,7 +292,7 @@ namespace key_sort_detail
 
                         ~keys_restorer() noexcept { std::ignore = reuse_storage_as<T>( uints, size ); }
                     } const restorer{ reuse_storage_as<uint_t>( keys.data(), keys.size() ), keys.size() };
-                    return sort_uints_in<Algo, Order>( std::span<uint_t>{ restorer.uints, restorer.size }, unique );
+                    return sort_uints<Algo, order>( std::span<uint_t>{ restorer.uints, restorer.size }, unique );
                 }()
             };
             // The key's promise to order as its unsigned reading (see

@@ -10,7 +10,9 @@
 ////////////////////////////////////////////////////////////////////////////////
 
 #include <psi/vm/sort.hpp>
+#include <psi/vm/allocation.hpp>
 #include <psi/vm/inplace_merge.hpp>
+#include <psi/vm/protection.hpp>
 #include <psi/vm/sort_keys.hpp>
 #include <psi/vm/sort_keys_radix.hpp>
 #include <psi/vm/containers/flat_set.hpp>
@@ -405,6 +407,69 @@ TYPED_TEST( sort_keys_typed, radix_unique_descending_agrees_with_std_sort_revers
 {
     if constexpr ( sort_key<TypeParam> )
         check_sort_unique_keys<key_sort_algo::radix, TypeParam, std::greater<>>();
+}
+#endif
+
+// Keys that are in the order already are only read: in read-only pages any write
+// ends the test with an access violation. The counts are on both sides of the
+// sizes at which pdqsort changes its method (24 and 128 keys) and of radix's
+// smallest one (1000).
+template <key_sort_algo Algo, typename T, key_order Order>
+void check_keys_in_order_are_only_read()
+{
+    using uint_t = key_sort_detail::key_uint_t<T>;
+    static constexpr std::size_t counts     []{ 1, 2, 3, 23, 24, 128, 129, 200, 999, 1'000, 100'000 };
+    static constexpr std::size_t run_lengths[]{ 1, 3, 1'000 }; // of equal keys
+    for ( auto const n          : counts      )
+    for ( auto const run_length : run_lengths )
+    {
+        auto const last_rank{ ( n - 1 ) / run_length };
+        if ( last_rank > std::numeric_limits<uint_t>::max() )
+            continue; // more different keys than the type has
+        auto const step{ std::numeric_limits<uint_t>::max() / std::max<std::size_t>( last_rank, 1 ) };
+        auto const key_at{ [ = ]( std::size_t const i ) noexcept
+        {
+            auto const rank{ i / run_length };
+            return make_key<T>( std::uint64_t{ key_sort_detail::is_descending<Order> ? last_rank - rank : rank } * step );
+        } };
+
+        auto         size { n * sizeof( T ) };
+        auto * const pages{ allocate( size ) };
+        ASSERT_NE( pages, nullptr );
+        std::span<T> const keys{ static_cast<T *>( pages ), n };
+        for ( std::size_t i{ 0 }; i < n; ++i )
+            std::construct_at( &keys[ i ], key_at( i ) );
+        ASSERT_TRUE( protect( pages, size, read_only ).succeeded() );
+
+        sort_keys<Algo>( keys, Order{} );
+        if ( run_length == 1 )
+        {
+            EXPECT_EQ( sort_unique_keys<Algo>( keys, Order{} ), n );
+        }
+        for ( std::size_t i{ 0 }; i < n; ++i )
+            ASSERT_TRUE( equivalent( keys[ i ], key_at( i ) ) ) << "key " << i << " of " << n;
+
+        free( pages, size );
+    }
+}
+
+TYPED_TEST( sort_keys_typed, pdq_only_reads_keys_that_are_in_order )
+{
+    if constexpr ( sort_key<TypeParam> )
+    {
+        check_keys_in_order_are_only_read<key_sort_algo::pdq, TypeParam, std::less   <>>();
+        check_keys_in_order_are_only_read<key_sort_algo::pdq, TypeParam, std::greater<>>();
+    }
+}
+
+#if PSI_VM_HAS_INTEGER_SORT
+TYPED_TEST( sort_keys_typed, radix_only_reads_keys_that_are_in_order )
+{
+    if constexpr ( sort_key<TypeParam> )
+    {
+        check_keys_in_order_are_only_read<key_sort_algo::radix, TypeParam, std::less   <>>();
+        check_keys_in_order_are_only_read<key_sort_algo::radix, TypeParam, std::greater<>>();
+    }
 }
 #endif
 
@@ -1019,8 +1084,8 @@ TEST( sort, agrees_with_std_stable_sort_whichever_partitioning_it_picks_or_is_to
 
 // A sort of keys that order as unsigned integers, by either order of the keys
 // themselves, is the sort of those integers and so goes to the one worker per
-// key width that sort_keys uses, whatever the key type or the spelling of the
-// comparator; anything else keeps the typed sort.
+// order and key width that sort_keys uses, whatever the key type or the spelling
+// of the comparator; anything else keeps the typed sort.
 TEST( sort, keys_that_order_as_unsigned_integers_take_the_worker_of_their_width )
 {
     namespace d = key_sort_detail;

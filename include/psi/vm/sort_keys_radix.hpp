@@ -45,14 +45,24 @@ PSI_WARNING_DISABLE_PUSH()
 PSI_WARNING_MSVC_DISABLE( 5030 ) // unrecognized attribute
 
 #if PSI_VM_HAS_INTEGER_SORT
+// What spreadsort distributes the keys by: the high bits of the key,
+// complemented when descending, as spreadsort numbers its bins upwards from the
+// first key in the order.
+template <key_order Order>
+struct radix_digit
+{
+    template <std::unsigned_integral U>
+    U operator()( U const key, unsigned const shift ) const noexcept { return static_cast<U>( static_cast<U>( key ^ order_mask<Order, U> ) >> shift ); }
+};
+
 // spreadsort::integer_sort allocates its bins on every call, so the worker
 // that calls it cannot fail only where an allocation cannot (see
 // key_sort_nothrow).
 template <>
 struct algorithm<key_sort_algo::radix>
 {
-    template <std::unsigned_integral U>
-    [[ gnu::always_inline ]] static void sort( U * const first, U * const last ) { boost::sort::spreadsort::integer_sort( first, last ); }
+    template <key_order Order, std::unsigned_integral U>
+    [[ gnu::always_inline ]] static void sort( U * const first, U * const last ) { boost::sort::spreadsort::integer_sort( first, last, radix_digit<Order>{}, Order{} ); }
 };
 #endif
 

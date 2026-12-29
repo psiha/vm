@@ -1,16 +1,17 @@
 ////////////////////////////////////////////////////////////////////////////////
 /// psi::vm::sort_keys -- sorting of keys that order as unsigned integers,
-/// through one out-of-line worker per (algorithm, key width).
+/// through one out-of-line worker per (algorithm, order, key width).
 ///
 /// Every call of pdqsort or spreadsort stamps the whole algorithm for its
 /// iterator and comparator types. The result of sorting keys that order as
 /// the unsigned integer their bytes spell does not depend on the type that
 /// spells them, so here every such key type of a width is sorted by one worker
 /// over that width's unsigned integer: a program gets at most one worker per
-/// (algorithm, width) pair, whatever key types it sorts. argsort_keys and
-/// argsort_by_key reuse the 64-bit workers for keys of up to 4 bytes with
-/// 32-bit indices, and add one pdqsort worker per (key width, index width)
-/// pair for the keys that leave no room to pack their index beside them.
+/// (algorithm, order, width), whatever key types it sorts. argsort_keys and
+/// argsort_by_key reuse the ascending 64-bit workers, in both orders, for keys
+/// of up to 4 bytes with 32-bit indices, and add one pdqsort worker per
+/// (key width, index width) pair for the keys that leave no room to pack their
+/// index beside them.
 /// sort_by_key sorts a range of indices by a computed key of up to 64 bits in
 /// bounded memory, through the same 64-bit workers, making no pass over the
 /// items that is not part of the sort.
@@ -180,7 +181,8 @@ namespace key_sort_detail
 /// Sorts the keys in the order of their unsigned reading, ascending unless
 /// std::greater<> is passed (see key_order), by pdqsort unless radix is asked
 /// for. Not stable - which is not observable: keys that compare equal have
-/// the same object representation.
+/// the same object representation. Keys that are in the order already, equal
+/// neighbours included, are only read.
 /// noexcept for pdq; for radix only where allocation cannot fail
 /// (PSI_NOEXCEPT_EXCEPT_BADALLOC).
 template <key_sort_algo Algo = key_sort_algo::pdq, sort_key T, key_order Order = std::less<>>
@@ -192,7 +194,8 @@ void sort_keys( std::span<T> const keys, Order = {} ) noexcept( key_sort_detail:
 /// Sorts the keys as sort_keys does, in the given order, and moves the first
 /// of each run of equal keys to the front, in that order, as std::unique
 /// does; returns how many keys that is. The keys past that count are left
-/// with unspecified values.
+/// with unspecified values. Keys that are in the order already and all
+/// different are only read.
 template <key_sort_algo Algo = key_sort_algo::pdq, sort_key T, key_order Order = std::less<>>
 [[ nodiscard ]] std::size_t sort_unique_keys( std::span<T> const keys, Order = {} ) noexcept( key_sort_detail::key_sort_nothrow<Algo> )
 {
