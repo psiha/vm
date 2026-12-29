@@ -1473,6 +1473,33 @@ TEST( vector_storage, heap_storage_data_has_the_storage_alignment_in_small_block
     }
 }
 
+// realloc( p, 0 ) frees the block or is undefined, by allocator, so the storage itself releases it.
+TEST( vector_storage, heap_storage_shrunk_to_nothing_releases_its_block )
+{
+    auto const exercise{ []<typename Vector>( Vector v )
+    {
+        for ( auto round{ 0 }; round < 2; ++round )
+        {
+            v.push_back( 42 );
+            v.clear();
+            v.shrink_to_fit();
+            EXPECT_EQ( v.data    (), nullptr );
+            EXPECT_EQ( v.capacity(), 0U      );
+        }
+        v.push_back( 43 );
+        EXPECT_EQ( v.front(), 43U );
+    } };
+    exercise( heap_vector<std::uint64_t, std::uint32_t>{} );
+    exercise( heap_vector<std::uint64_t, std::uint32_t, heap_options{ .alignment = 16 }>{} );
+    exercise( vector<heap_storage<std::uint64_t, std::uint32_t, crt_allocator<std::byte, std::uint32_t>>>{} );
+#if PSI_VM_HAS_JEMALLOC
+    exercise( vector<heap_storage<std::uint64_t, std::uint32_t, jemalloc_allocator<std::byte, std::uint32_t>>>{} );
+#endif
+#if PSI_VM_HAS_TCMALLOC
+    exercise( vector<heap_storage<std::uint64_t, std::uint32_t, tcmalloc_allocator<std::byte, std::uint32_t>>>{} );
+#endif
+}
+
 
 ////////////////////////////////////////////////////////////////////////////////
 // Growth of the heap storage by element kind: bit by bit movable, movable only

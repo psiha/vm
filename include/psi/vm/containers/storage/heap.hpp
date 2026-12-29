@@ -509,6 +509,14 @@ public:
             BOOST_ASSUME( !target_size );
             return data();
         }
+        // Not left to the allocators: a resize to zero bytes frees the block in
+        // some of them (realloc), keeps one in others and is undefined in
+        // jemalloc.
+        if ( !target_size )
+        {
+            storage_free();
+            return data();
+        }
         // Gate in-place shrink on alignment: CRT's _expand only works on regular malloc allocations.
         constexpr bool effective_guaranteed_in_place_shrink{
             al::guaranteed_in_place_shrink &&
@@ -544,11 +552,6 @@ public:
             // as growth does: in place where the allocator can release the
             // tail there, else the elements are moved into a block of the
             // target size.
-            if ( !target_size )
-            {
-                storage_free();
-                return data();
-            }
             auto const old_capacity{ capacity() };
             if ( shrink_block_in_place( target_size ) )
             {
@@ -562,7 +565,7 @@ public:
             try { relocate_to( target_size, capacity(), target_size ); }
             catch ( ... ) { storage_shrink_size_to( target_size ); return data(); }
         }
-        BOOST_ASSUME( p_array_ || !target_size );
+        BOOST_ASSUME( p_array_ );
         BOOST_ASSUME( is_aligned( p_array_, alignment ) );
         storage_shrink_size_to( target_size );
         update_capacity       ( target_size );

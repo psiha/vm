@@ -278,7 +278,8 @@ struct crt_allocator
     // true because _expand is UB on _aligned_malloc'd blocks regardless of ASan.)
     // PSI_VM_NO_INPLACE_SHRINK: opt-in carve-out for consumers running the plain
     // system CRT (no mi/je override) under full PageHeap / Application Verifier —
-    // there _expand(ptr, 0) (an empty-container shrink_to_fit) is routed through
+    // there _expand(ptr, 0) (which heap_storage does not ask for, but a direct call
+    // of try_shrink_in_place can) is routed through
     // _aligned_offset_malloc(0) -> _invalid_parameter -> abort; the realloc shrink
     // path (realloc(ptr,0) == free) is instrumentation-safe.
     static constexpr bool guaranteed_in_place_shrink{ false };

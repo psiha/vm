@@ -124,7 +124,8 @@ struct tcmalloc_allocator
     // No try_expand / try_shrink_in_place -- heap_storage uses allocate+move+free path.
 
 private:
-    // Returns nullptr, and keeps the block, if there is no memory.
+    // Returns nullptr, and keeps the block, if there is no memory. target_size is
+    // not zero: tc_realloc() would free the block and return nullptr too.
     template <std::uint8_t alignment>
     [[ nodiscard ]]
     static pointer do_resize( pointer const current_address, size_type const current_size, size_type const target_size ) noexcept
