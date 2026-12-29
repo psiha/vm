@@ -109,6 +109,17 @@ else()
         target_include_directories( vm_unit_tests SYSTEM PRIVATE "${psi_vm_test_boost_${library}_SOURCE_DIR}/include" )
     endforeach()
 endif()
+# The jemalloc and tcmalloc allocators are tested with the installed library.
+# jemalloc.hpp calls the functions with the je_ prefix, which jemalloc has only
+# when it was configured with --with-jemalloc-prefix=je_ (the macOS default).
+foreach( allocator IN ITEMS jemalloc tcmalloc )
+    string( TOUPPER ${allocator} ALLOCATOR )
+    if ( PSI_VM_${ALLOCATOR} )
+        find_library( psi_vm_test_${allocator} ${allocator} REQUIRED )
+        target_link_libraries     ( vm_unit_tests PRIVATE "${psi_vm_test_${allocator}}" )
+        target_compile_definitions( vm_unit_tests PRIVATE PSI_VM_HAS_${ALLOCATOR}=1 )
+    endif()
+endforeach()
 if ( PSI_VM_BENCH_ABSL )
     target_link_libraries     ( vm_unit_tests PRIVATE absl::btree )
     target_compile_definitions( vm_unit_tests PRIVATE HAVE_ABSL=1 )

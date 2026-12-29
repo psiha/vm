@@ -161,11 +161,9 @@ namespace detail
     //! caller does not save registers around them: only these shared copies
     //! do.
     //!
-    //! `alignment` is what the allocator is asked for: callers pass the
-    //! default alignment (alignof( std::max_align_t )) for anything that is
-    //! not over-aligned, because no allocator tells apart the alignments up to
-    //! it (they only tell whether it is exceeded) so those need not each get
-    //! their own copy.
+    //! `alignment` is what the allocator is asked for: callers pass
+    //! small_block_alignment for every smaller alignment, because every block
+    //! has it, however small, so those need not each get their own copy.
     //! `report_usable` is whether the usable size is wanted at all (a
     //! container that does not cache its capacity has no use for it).
     template <typename Shell, std::uint8_t alignment, bool report_usable>
@@ -259,11 +257,11 @@ private:
         else
             return true;
     }() };
-    // The cold paths' allocator calls (see heap_block_ops), asked for the
-    // default alignment unless this storage is over-aligned. A block may be
+    // The cold paths' allocator calls (see heap_block_ops). A block may be
     // allocated with one alignment and released with another, as long as
-    // neither is over-aligned, because the allocators treat those alike.
-    using block_ops = detail::heap_block_ops<shell_t, ( alignment > alignof( std::max_align_t ) ) ? alignment : std::uint8_t{ alignof( std::max_align_t ) }, options.cache_capacity && cache_usable>;
+    // neither exceeds small_block_alignment, because the allocators treat those
+    // alike.
+    using block_ops = detail::heap_block_ops<shell_t, std::max( alignment, detail::small_block_alignment ), options.cache_capacity && cache_usable>;
 
     [[nodiscard]] static constexpr std::size_t byte_count( size_type const element_count ) noexcept
     {

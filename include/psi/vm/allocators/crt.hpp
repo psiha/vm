@@ -63,7 +63,7 @@ namespace detail
     }
 
     // From GCC docs: realloc-like functions have this property (malloc/restrict) as long as the old pointer is never referred to (including comparing it to the new pointer) after the function returns a non-NULL value.
-    PSI_COLD [[ using gnu: assume_aligned( guaranteed_alignment ), malloc ]]
+    PSI_COLD [[ gnu::malloc ]]
 #ifdef _MSC_VER
     __declspec( restrict, noalias )
 #endif
@@ -127,7 +127,7 @@ namespace detail
         if constexpr ( alignment > guaranteed_alignment )
             return crt_aligned_realloc( existing_allocation_address, existing_allocation_size, new_size, alignment );
         else
-            return crt_realloc( existing_allocation_address, new_size );
+            return crt_realloc( existing_allocation_address, aligned_block_size<alignment>( new_size ) );
     }
 #ifdef _MSC_VER
     __declspec( noalias )
@@ -179,7 +179,7 @@ struct crt_allocator
     static pointer allocate( size_type const count, [[ maybe_unused ]] void const * const hint = nullptr )
     {
         BOOST_ASSUME( count <= base::max_size() );
-        auto const byte_size{ count * sizeof( T ) };
+        auto const byte_size{ detail::aligned_block_size<alignment>( count * sizeof( T ) ) };
         void * new_allocation{ nullptr };
         if constexpr ( alignment > detail::guaranteed_alignment )
         {

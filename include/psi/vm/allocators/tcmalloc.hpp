@@ -26,8 +26,10 @@
 
 #include <boost/assert.hpp>
 
+#include <algorithm> // min
 #include <cstddef>
 #include <cstdint>
+#include <cstring> // memcpy
 //------------------------------------------------------------------------------
 // tcmalloc provides these as C functions (either via override or explicit prefix)
 extern "C"
@@ -62,9 +64,9 @@ struct tcmalloc_allocator
     static pointer allocate( size_type const count, void const * const /*hint*/ = nullptr )
     {
         BOOST_ASSUME( count <= base::max_size() );
-        auto const byte_size{ count * sizeof( T ) };
+        auto const byte_size{ detail::aligned_block_size<alignment>( count * sizeof( T ) ) };
         void * new_allocation;
-        if constexpr ( alignment > alignof( std::max_align_t ) )
+        if constexpr ( alignment > detail::guaranteed_alignment )
             new_allocation = ::tc_memalign( alignment, byte_size );
         else
             new_allocation = ::tc_malloc( byte_size );
@@ -82,10 +84,9 @@ struct tcmalloc_allocator
 
     template <std::uint8_t alignment = detail::safe_alignof_v<T>>
     [[ nodiscard ]]
-    static pointer grow_to( pointer const current_address, size_type const /*current_size*/, size_type const target_size )
+    static pointer grow_to( pointer const current_address, size_type const current_size, size_type const target_size )
     {
-        auto const byte_size{ target_size * sizeof( T ) };
-        auto * const result{ static_cast<pointer>( ::tc_realloc( current_address, byte_size ) ) };
+        auto * const result{ do_resize<alignment>( current_address, current_size, target_size ) };
         if ( !result ) [[ unlikely ]]
             detail::throw_bad_alloc();
         return result;
@@ -96,8 +97,7 @@ struct tcmalloc_allocator
     static pointer shrink_to( pointer const current_address, size_type const current_size, size_type const target_size ) noexcept
     {
         BOOST_ASSUME( target_size <= current_size );
-        auto const byte_size{ target_size * sizeof( T ) };
-        auto * const result{ static_cast<pointer>( ::tc_realloc( current_address, byte_size ) ) };
+        auto * const result{ do_resize<alignment>( current_address, current_size, target_size ) };
         return result ? result : current_address;
     }
 
@@ -122,6 +122,30 @@ struct tcmalloc_allocator
 
     // tcmalloc does not expose an in-place expansion or shrink API.
     // No try_expand / try_shrink_in_place -- heap_storage uses allocate+move+free path.
+
+private:
+    // Returns nullptr, and keeps the block, if there is no memory.
+    template <std::uint8_t alignment>
+    [[ nodiscard ]]
+    static pointer do_resize( pointer const current_address, size_type const current_size, size_type const target_size ) noexcept
+    {
+        auto const byte_size{ detail::aligned_block_size<alignment>( target_size * sizeof( T ) ) };
+        if constexpr ( alignment > detail::guaranteed_alignment )
+        {
+            // tc_realloc does not keep the alignment of a block that it moves.
+            auto * const new_allocation{ ::tc_memalign( alignment, byte_size ) };
+            if ( new_allocation && current_address ) [[ likely ]]
+            {
+                std::memcpy( new_allocation, current_address, std::min( current_size, target_size ) * sizeof( T ) );
+                ::tc_free( current_address );
+            }
+            return static_cast<pointer>( new_allocation );
+        }
+        else
+        {
+            return static_cast<pointer>( ::tc_realloc( current_address, byte_size ) );
+        }
+    }
 }; // struct tcmalloc_allocator
 
 //------------------------------------------------------------------------------

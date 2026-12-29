@@ -76,9 +76,9 @@ struct mi_heap_allocator
     {
         BOOST_ASSUME( count <= base::max_size() );
         BOOST_ASSERT_MSG( heap_, "mi_heap_allocator: no heap assigned" );
-        auto const byte_size{ count * sizeof( T ) };
+        auto const byte_size{ detail::aligned_block_size<alignment>( count * sizeof( T ) ) };
         void * p;
-        if constexpr ( alignment > alignof( std::max_align_t ) )
+        if constexpr ( alignment > detail::guaranteed_alignment )
             p = ::mi_heap_malloc_aligned( heap_, byte_size, alignment );
         else
             p = ::mi_heap_malloc( heap_, byte_size );
@@ -100,9 +100,9 @@ struct mi_heap_allocator
     pointer grow_to( pointer const current_address, size_type const /*current_size*/, size_type const target_size )
     {
         BOOST_ASSERT_MSG( heap_, "mi_heap_allocator: no heap assigned" );
-        auto const byte_size{ target_size * sizeof( T ) };
+        auto const byte_size{ detail::aligned_block_size<alignment>( target_size * sizeof( T ) ) };
         void * p;
-        if constexpr ( alignment > alignof( std::max_align_t ) )
+        if constexpr ( alignment > detail::guaranteed_alignment )
             p = ::mi_heap_realloc_aligned( heap_, current_address, byte_size, alignment );
         else
             p = ::mi_heap_realloc( heap_, current_address, byte_size );
@@ -118,9 +118,9 @@ struct mi_heap_allocator
     {
         BOOST_ASSUME( target_size <= current_size );
         BOOST_ASSERT_MSG( heap_, "mi_heap_allocator: no heap assigned" );
-        auto const byte_size{ target_size * sizeof( T ) };
+        auto const byte_size{ detail::aligned_block_size<alignment>( target_size * sizeof( T ) ) };
         void * p;
-        if constexpr ( alignment > alignof( std::max_align_t ) )
+        if constexpr ( alignment > detail::guaranteed_alignment )
             p = ::mi_heap_realloc_aligned( heap_, current_address, byte_size, alignment );
         else
             p = ::mi_heap_realloc( heap_, current_address, byte_size );
