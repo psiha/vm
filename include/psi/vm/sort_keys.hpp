@@ -506,8 +506,10 @@ namespace key_sort_detail
             }
             if ( shift == 0 )
             {
-                // equal keys, too many to gather: order the items themselves
-                vm::sort( first + static_cast<diff_t>( begin ), first + static_cast<diff_t>( end ), std::less<>{} );
+                // Equal keys, too many to gather: order the items themselves.
+                // The policy is named because its default can differ between
+                // translation units and is no part of this function's name.
+                vm::sort<comparator_erasure::never>( first + static_cast<diff_t>( begin ), first + static_cast<diff_t>( end ), std::less<>{} );
                 continue;
             }
             // Partition in place on the next digit (American flag sort).

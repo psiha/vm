@@ -68,7 +68,8 @@ enum struct comparator_erasure : std::uint8_t
               ///< (sort_key) with one sort for both orders. The standard
               ///< comparators keep their typed sorts: there are at most two of
               ///< them per key type, and they are several times faster. With a
-              ///< projection they count as comparators of the caller's own
+              ///< projection they count as comparators of the caller's own. One
+              ///< that states allow_comparator_erasure{ false } is not erased
     always    ///< type-erase unconditionally, regardless of the comparator's size:
               ///< for callers that want no per-comparator-type instantiation of
               ///< the algorithm. The comparator's size says nothing about whether

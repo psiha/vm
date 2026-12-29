@@ -854,6 +854,12 @@ namespace
     // what a comparator states to the containers
     struct stated_branchless : std::less<> { static constexpr bool is_branchless{ true  }; };
     struct stated_branching  : std::less<> { static constexpr bool is_branchless{ false }; };
+
+    struct refuses_by_a_member
+    {
+        static constexpr bool allow_comparator_erasure{ false };
+        bool operator()( std::uint32_t const l, std::uint32_t const r ) const noexcept { return std::uint8_t( l ) < std::uint8_t( r ); }
+    };
     static_assert( Komparator<std::less<>      >::partitioning == sort_partitioning::automatic  );
     static_assert( Komparator<stated_branchless>::partitioning == sort_partitioning::branchless );
     static_assert( Komparator<stated_branching >::partitioning == sort_partitioning::branching  );
@@ -1023,8 +1029,23 @@ TEST( sort, the_preferred_erasure_leaves_out_standard_comparators_and_class_keys
     vm::sort<preferred>( integers.begin(), integers.end(), by_mutable_reference );
     EXPECT_EQ( integers, ( std::vector<int>{ 3, 2, 1 } ) );
 
+    // nor is one erased that refuses it, with a projection or without
+    using to_itself = decltype( []( std::uint32_t const key ) noexcept { return key; } );
+    static_assert( !detail::erases<preferred, erasure_opt_out<by_low_byte>, std::uint32_t> );
+    static_assert( !detail::erases<preferred, refuses_by_a_member         , std::uint32_t> );
+    static_assert(  detail::erases<preferred, detail::projected_predicate<by_low_byte                 , to_itself>, std::uint32_t> );
+    static_assert( !detail::erases<preferred, detail::projected_predicate<erasure_opt_out<by_low_byte>, to_itself>, std::uint32_t> );
+
     std::vector<std::uint32_t> values{ 0x103, 0x201, 0x302 };
+    vm::sort<preferred>( values, erasure_opt_out<by_low_byte>{} );
+    EXPECT_EQ( values, ( std::vector<std::uint32_t>{ 0x201, 0x302, 0x103 } ) );
+    values = { 0x103, 0x201, 0x302 };
     vm::sort<preferred>( values, by_low_byte{} );
+    EXPECT_EQ( values, ( std::vector<std::uint32_t>{ 0x201, 0x302, 0x103 } ) );
+
+    // the default
+    values = { 0x103, 0x201, 0x302 };
+    vm::sort( values, by_low_byte{} );
     EXPECT_EQ( values, ( std::vector<std::uint32_t>{ 0x201, 0x302, 0x103 } ) );
 }
 

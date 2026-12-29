@@ -1,21 +1,24 @@
 ////////////////////////////////////////////////////////////////////////////////
-/// psi::vm::sort -- reusable pdqsort front end with OPT-IN comparator/iterator
+/// psi::vm::sort -- reusable pdqsort front end with optional comparator/iterator
 /// type erasure, and sort_unique, the sort followed by deduplication.
 ///
 /// The erasure trades a perfectly-predicted indirect comparator call for
 /// collapsing the per-(iterator, comparator) pdqsort instantiation family to
 /// one shared worker per key type -- a binary-size (icache) optimisation that
-/// only pays off for "fat" (non-register-passable) comparators. Because it is
-/// a trade-off, it is strictly OPT-IN:
+/// makes each comparison slower. Because it is a trade-off, it is chosen:
+///   * by the build: sort() and sort_unique() erase the comparators of the
+///     caller's own in a translation unit compiled for size and none in any
+///     other (see default_comparator_erasure);
 ///   * explicitly, via the Erasure template parameter of sort(); or
 ///   * per comparator type, by giving the comparator a
 ///     `static constexpr bool allow_comparator_erasure{ true };` member --
 ///     honoured by the psi::vm sorted containers (flat_set/flat_map/b+tree via
 ///     Komparator) so a user picks the size-optimised-erased vs
 ///     fully-typed-monomorphic shape per container instantiation.
+/// The containers erase only what the comparator type allows, in every build.
 /// Even when allowed, erasure is ATTEMPTED only when the internal heuristics
-/// say it can win (see erasure_applies below); comparator_erasure::always
-/// skips that heuristic and erases whenever the key permits it (see erases).
+/// say it can win (see erasure_applies below); comparator_erasure::preferred
+/// and always skip that heuristic (see erases).
 ///
 /// Copyright (c) Domagoj Saric.
 ///
@@ -145,10 +148,19 @@ namespace detail
     template <typename Comparator, typename Key>
     bool constexpr erasure_applies{ !can_be_passed_in_reg<Comparator> && erasable_key<Key> };
 
+    /// Whether the comparator says that it must not be erased (erasure_opt_out,
+    /// or a member of its own).
+    template <typename Comparator>
+    bool constexpr refuses_erasure{ requires { requires( !Comparator::allow_comparator_erasure ); } && comparator_erasure_of<Comparator> == comparator_erasure::never };
+
+    template <typename Comparator, typename Projection> struct projected_predicate;
+    template <typename Comparator, typename Projection>
+    bool constexpr refuses_erasure<projected_predicate<Comparator, Projection>>{ refuses_erasure<Comparator> };
+
     /// Whether a sort/merge with the given policy goes through the erased
-    /// worker. `preferred` leaves out the standard comparators, and those that do
-    /// not accept constant keys (one that takes a Key &), which the erased
-    /// predicate cannot call. `always` is deterministic: it depends on the key
+    /// worker. `preferred` leaves out the standard comparators, those that refuse
+    /// erasure, and those that do not accept constant keys (one that takes a
+    /// Key &), which the erased predicate cannot call. `always` is deterministic: it depends on the key
     /// only and is a compile error when the key cannot be erased.
     template <comparator_erasure Erasure, typename Comparator, typename Key>
     bool constexpr erases{ []
@@ -157,7 +169,7 @@ namespace detail
                        "comparator_erasure::always requires a scalar, register-passable key type" );
         return
             Erasure == comparator_erasure::always ||
-            ( Erasure == comparator_erasure::preferred && erasable_key<Key> && !is_direct_comparator<Comparator, Key> && std::is_invocable_v<Comparator const &, Key const &, Key const &> ) ||
+            ( Erasure == comparator_erasure::preferred && erasable_key<Key> && !is_direct_comparator<Comparator, Key> && !refuses_erasure<Comparator> && std::is_invocable_v<Comparator const &, Key const &, Key const &> ) ||
             ( Erasure == comparator_erasure::allowed   && erasure_applies<Comparator, Key> );
     }() };
 
@@ -280,10 +292,11 @@ namespace key_sort_detail
     };
 } // namespace key_sort_detail
 
-/// pdqsort front end. Erasure (when allowed AND applicable per the heuristic)
-/// routes through a [[gnu::noinline]] type-erased worker -- over naked
-/// pointers for contiguous ranges -- so one worker instantiation serves all
-/// callers; otherwise fully-typed pdqsort with the trivially-copyable
+/// pdqsort front end. Erasure (see comparator_erasure for when, and
+/// default_comparator_erasure for what a call that does not name it gets)
+/// routes through a [[gnu::noinline]] type-erased worker -- over naked pointers
+/// for contiguous ranges -- so one worker instantiation serves all callers;
+/// otherwise fully-typed pdqsort with the trivially-copyable
 /// predicate wrapper. Partitioning picks between pdqsort's branchless and
 /// branching variants (see sort_partitioning). The range overload sorts that
 /// same range. A projection -- a member pointer, as std::ranges::sort takes --
@@ -300,7 +313,7 @@ namespace key_sort_detail
 /// it keeps the branching partition and its own sort. Such a sort only reads
 /// keys that are in the order already, as sort_keys does; every other sort may
 /// write to them even then.
-template <comparator_erasure Erasure = comparator_erasure::never, sort_partitioning Partitioning = sort_partitioning::automatic, std::random_access_iterator It, typename Comparator = std::ranges::less, typename Projection = std::identity>
+template <comparator_erasure Erasure = default_comparator_erasure, sort_partitioning Partitioning = sort_partitioning::automatic, std::random_access_iterator It, typename Comparator = std::ranges::less, typename Projection = std::identity>
 constexpr void sort( It const first, It const last, Comparator const & __restrict comp = {}, [[ maybe_unused ]] Projection const & proj = {} ) noexcept
 {
     if constexpr ( !std::same_as<std::remove_cvref_t<Projection>, std::identity> )
@@ -366,7 +379,7 @@ constexpr void sort( It const first, It const last, Comparator const & __restric
     }
 }
 
-template <comparator_erasure Erasure = comparator_erasure::never, sort_partitioning Partitioning = sort_partitioning::automatic, std::ranges::random_access_range Range, typename Comparator = std::ranges::less, typename Projection = std::identity>
+template <comparator_erasure Erasure = default_comparator_erasure, sort_partitioning Partitioning = sort_partitioning::automatic, std::ranges::random_access_range Range, typename Comparator = std::ranges::less, typename Projection = std::identity>
 requires std::same_as<std::ranges::iterator_t<Range>, std::ranges::sentinel_t<Range>>
       && std::indirect_strict_weak_order<Comparator, std::projected<std::ranges::iterator_t<Range>, Projection>>
 constexpr void sort( Range && range, Comparator const & comp = {}, Projection const & proj = {} ) noexcept
@@ -390,7 +403,7 @@ constexpr void sort( Range && range, Comparator const & comp = {}, Projection co
 /// projected keys and an unspecified element of each run is kept. noexcept
 /// as sort() is: a comparator, a projection or an element move that throws
 /// terminates.
-template <comparator_erasure Erasure = comparator_erasure::never, sort_partitioning Partitioning = sort_partitioning::automatic, std::random_access_iterator It, typename Comparator = std::ranges::less, typename Projection = std::identity>
+template <comparator_erasure Erasure = default_comparator_erasure, sort_partitioning Partitioning = sort_partitioning::automatic, std::random_access_iterator It, typename Comparator = std::ranges::less, typename Projection = std::identity>
 [[ nodiscard ]] constexpr It sort_unique( It const first, It const last, Comparator const & comp = {}, [[ maybe_unused ]] Projection const & proj = {} ) noexcept
 {
     if constexpr ( !std::same_as<std::remove_cvref_t<Projection>, std::identity> )
@@ -450,7 +463,7 @@ template <comparator_erasure Erasure = comparator_erasure::never, sort_partition
 /// standard and psi::vm containers, whose shrinking resize neither allocates
 /// nor constructs, but a property of the container rather than one checked
 /// here - resize() is noexcept for none of them, as growing allocates.
-template <comparator_erasure Erasure = comparator_erasure::never, sort_partitioning Partitioning = sort_partitioning::automatic, std::ranges::random_access_range Container, typename Comparator = std::ranges::less, typename Projection = std::identity>
+template <comparator_erasure Erasure = default_comparator_erasure, sort_partitioning Partitioning = sort_partitioning::automatic, std::ranges::random_access_range Container, typename Comparator = std::ranges::less, typename Projection = std::identity>
 requires requires( Container & container ) { container.resize( std::ranges::size( container ) ); }
 constexpr void sort_unique( Container & container, Comparator const & comp = {}, Projection const & proj = {} ) noexcept
 {
