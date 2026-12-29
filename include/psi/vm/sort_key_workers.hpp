@@ -325,17 +325,23 @@ namespace key_sort_detail
         return kept;
     }
 
+    struct sort_result
+    {
+        std::size_t kept;    // how many keys are left: fewer than there were only if repeated ones were to be removed
+        bool        written; // whether the keys were not in order already and were written to
+    };
+
     // Sorts the keys as the unsigned integers of their size. Whether there is
     // anything to do is found out before the storage is handed to the worker:
     // the hand-over can write to it too (see reuse_storage_as). On keys that are
     // not in order the check ends at the first one out of place.
     template <key_sort_algo Algo, key_order Order, comparator_erasure Erasure, sort_key T>
-    std::size_t sort_as_uints( std::span<T> const keys, bool const unique ) noexcept( key_sort_nothrow<Algo> )
+    sort_result sort_as_uints( std::span<T> const keys, bool const unique ) noexcept( key_sort_nothrow<Algo> )
     {
         using uint_t = key_uint_t<T>;
         using order  = worker_order<Order>;
         if ( keys.size() < 2 )
-            return keys.size();
+            return { keys.size(), false };
         auto const worker{ []( std::span<uint_t> const uints, bool const uniq ) noexcept( key_sort_nothrow<Algo> )
         {
             if constexpr ( is_descending<Order> && one_sort_for_both_orders<Erasure> )
@@ -346,7 +352,7 @@ namespace key_sort_detail
         auto const in_order{ are_in_order<order, uint_t>( keys.data(), keys.size(), unique ) };
         if constexpr ( std::is_same_v<T, uint_t> )
         {
-            return in_order ? keys.size() : worker( keys, unique );
+            return { in_order ? keys.size() : worker( keys, unique ), !in_order };
         }
         else
         {
@@ -384,7 +390,7 @@ namespace key_sort_detail
                     "a key that states orders_as_unsigned does not order as its unsigned reading"
                 );
             }
-            return kept;
+            return { kept, !in_order };
         }
     }
 } // namespace key_sort_detail

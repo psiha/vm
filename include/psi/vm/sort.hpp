@@ -417,7 +417,7 @@ template <comparator_erasure Erasure = default_comparator_erasure, sort_partitio
         {
             if !consteval
             {
-                auto const kept_count{ key_sort_detail::sort_as_uints<key_sort_algo::pdq, key_sort_detail::order_of<Comparator, value_t>, Erasure>( std::span<value_t>{ std::to_address( first ), std::to_address( last ) }, true ) };
+                auto const kept_count{ key_sort_detail::sort_as_uints<key_sort_algo::pdq, key_sort_detail::order_of<Comparator, value_t>, Erasure>( std::span<value_t>{ std::to_address( first ), std::to_address( last ) }, true ).kept };
                 return first + static_cast<std::iter_difference_t<It>>( kept_count );
             }
         }

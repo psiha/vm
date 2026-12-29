@@ -318,7 +318,8 @@ void check_sort_keys()
         auto       actual  { make_input<T>( s, n, ++seed ) };
         auto       expected{ actual };
         std::stable_sort( expected.begin(), expected.end(), reference_order<Order> );
-        sort_keys<Algo, Erasure>( std::span{ actual }, Order{} );
+        auto const unsorted{ !std::is_sorted( actual.begin(), actual.end(), reference_order<Order> ) };
+        EXPECT_EQ( ( sort_keys<Algo, Erasure>( std::span{ actual }, Order{} ) ), unsorted ) << "shape " << static_cast<int>( s ) << ", n " << n;
         EXPECT_TRUE( same_bytes( actual, expected ) ) << "shape " << static_cast<int>( s ) << ", n " << n;
     }
 }
@@ -381,7 +382,7 @@ void check_sort_unique_keys()
         EXPECT_TRUE( same_bytes( actual, expected ) ) << "shape " << static_cast<int>( s ) << ", n " << n;
 
         auto truncated{ input };
-        sort_unique_keys<Algo, Erasure>( truncated, Order{} );
+        EXPECT_EQ( ( sort_unique_keys<Algo, Erasure>( truncated, Order{} ) ), !std::ranges::equal( input, expected, equivalent<T> ) );
         EXPECT_TRUE( same_bytes( truncated, expected ) ) << "std::vector, shape " << static_cast<int>( s ) << ", n " << n;
 
         heap_vector<T, std::uint32_t> heap_truncated;
@@ -456,10 +457,10 @@ void check_keys_in_order_are_only_read()
             std::construct_at( &keys[ i ], key_at( i ) );
         ASSERT_TRUE( protect( pages, size, read_only ).succeeded() );
 
-        sort_keys<Algo, Erasure>( keys, Order{} );
+        EXPECT_FALSE( ( sort_keys<Algo, Erasure>( keys, Order{} ) ) );
         if ( run_length == 1 )
         {
-            EXPECT_EQ( sort_unique_keys<Algo, Erasure>( keys, Order{} ), n );
+            EXPECT_EQ( ( sort_unique_keys<Algo, Erasure>( keys, Order{} ) ), n );
         }
         for ( std::size_t i{ 0 }; i < n; ++i )
             ASSERT_TRUE( equivalent( keys[ i ], key_at( i ) ) ) << "key " << i << " of " << n;
