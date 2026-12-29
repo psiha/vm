@@ -28,6 +28,7 @@
 
 #include <jemalloc/jemalloc.h>
 
+#include <bit> // countr_zero
 #include <cstddef>
 #include <cstdint>
 #include <cstdio> // snprintf (for mallctl arena command)
@@ -50,14 +51,14 @@ struct jemalloc_allocator
     template <class U> struct rebind { using other = jemalloc_allocator<U, sz_t>; };
 
     template <std::uint8_t alignment = detail::safe_alignof_v<T>>
-    static int consteval je_flags() noexcept { return ( alignment > alignof( std::max_align_t ) ) ? MALLOCX_ALIGN( alignment ) : 0; }
+    static int consteval je_flags() noexcept { return ( alignment > detail::guaranteed_alignment ) ? MALLOCX_LG_ALIGN( std::countr_zero( alignment ) ) : 0; } // (MALLOCX_ALIGN calls ffs(), which is not constexpr)
 
     template <std::uint8_t alignment = detail::safe_alignof_v<T>>
     [[ nodiscard ]] PSI_COLD [[ using gnu: assume_aligned( alignment ), malloc, returns_nonnull ]]
     static pointer allocate( size_type const count, void const * const /*hint*/ = nullptr )
     {
         BOOST_ASSUME( count <= base::max_size() );
-        auto * const ptr{ static_cast<pointer>( ::je_mallocx( count * sizeof( T ), je_flags<alignment>() ) ) };
+        auto * const ptr{ static_cast<pointer>( ::je_mallocx( detail::aligned_block_size<alignment>( count * sizeof( T ) ), je_flags<alignment>() ) ) };
         if ( !ptr ) [[ unlikely ]]
             detail::throw_bad_alloc();
         return ptr;
@@ -67,7 +68,7 @@ struct jemalloc_allocator
     static void deallocate( pointer const ptr, size_type const size = 0 ) noexcept
     {
         if ( size )
-            ::je_sdallocx( ptr, size * sizeof( T ), je_flags<alignment>() );
+            ::je_sdallocx( ptr, detail::aligned_block_size<alignment>( size * sizeof( T ) ), je_flags<alignment>() );
         else
             ::je_dallocx( ptr, je_flags<alignment>() );
     }
@@ -76,7 +77,7 @@ struct jemalloc_allocator
     [[ nodiscard ]]
     static pointer grow_to( pointer const current_address, size_type const /*current_size*/, size_type const target_size )
     {
-        auto * const ptr{ static_cast<pointer>( ::je_rallocx( current_address, target_size * sizeof( T ), je_flags<alignment>() ) ) };
+        auto * const ptr{ static_cast<pointer>( ::je_rallocx( current_address, detail::aligned_block_size<alignment>( target_size * sizeof( T ) ), je_flags<alignment>() ) ) };
         if ( !ptr ) [[ unlikely ]]
             detail::throw_bad_alloc();
         return ptr;
@@ -87,7 +88,7 @@ struct jemalloc_allocator
     static pointer shrink_to( pointer const current_address, size_type const current_size, size_type const target_size ) noexcept
     {
         BOOST_ASSUME( target_size <= current_size );
-        auto * const ptr{ static_cast<pointer>( ::je_rallocx( current_address, target_size * sizeof( T ), je_flags<alignment>() ) ) };
+        auto * const ptr{ static_cast<pointer>( ::je_rallocx( current_address, detail::aligned_block_size<alignment>( target_size * sizeof( T ) ), je_flags<alignment>() ) ) };
         return ptr ? ptr : current_address;
     }
 

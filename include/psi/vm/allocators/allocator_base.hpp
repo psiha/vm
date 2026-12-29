@@ -37,6 +37,8 @@
 
 #include <boost/assert.hpp>
 
+#include <algorithm> // std::max
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>  // std::allocation_result
@@ -68,7 +70,23 @@ namespace allocation_flags
 namespace detail
 {
     // https://www.gnu.org/software/libc/manual/html_node/Aligned-Memory-Blocks.html
-    inline std::uint8_t constexpr guaranteed_alignment{ 16 }; // all known x64 and arm64 platforms
+    inline std::uint8_t constexpr guaranteed_alignment { 16 }; // all known x64 and arm64 platforms
+    // mimalloc, jemalloc and tcmalloc give guaranteed_alignment only to blocks
+    // of at least that many bytes. Their smaller blocks have this alignment, and
+    // so do malloc's when one of them replaces it.
+    inline std::uint8_t constexpr small_block_alignment{ 8 };
+
+    // The number of bytes to request from them for a block of byte_size bytes
+    // with this alignment. Alignments above guaranteed_alignment need the
+    // allocator's function for aligned blocks, which takes byte_size as it is.
+    template <std::uint8_t alignment>
+    [[ gnu::const ]] constexpr std::size_t aligned_block_size( std::size_t const byte_size ) noexcept
+    {
+        if constexpr ( ( alignment > small_block_alignment ) && ( alignment <= guaranteed_alignment ) )
+            return std::max<std::size_t>( byte_size, alignment );
+        else
+            return byte_size;
+    }
 
     // Alignment of T that is safe for incomplete types. Falls back to max_align_t
     // when T is incomplete (forward-declared). This allows allocator class templates

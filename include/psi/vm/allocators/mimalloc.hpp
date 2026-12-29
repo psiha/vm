@@ -51,9 +51,9 @@ struct mimalloc_allocator
     static pointer allocate( size_type const count, void const * const /*hint*/ = nullptr )
     {
         BOOST_ASSUME( count <= base::max_size() );
-        auto const byte_size{ count * sizeof( T ) };
+        auto const byte_size{ detail::aligned_block_size<alignment>( count * sizeof( T ) ) };
         void * p;
-        if constexpr ( alignment > alignof( std::max_align_t ) )
+        if constexpr ( alignment > detail::guaranteed_alignment )
             p = ::mi_malloc_aligned( byte_size, alignment );
         else
             p = ::mi_malloc( byte_size );
@@ -73,9 +73,9 @@ struct mimalloc_allocator
     static pointer grow_to( pointer const current_address, size_type const current_size, size_type const target_size )
     {
         BOOST_ASSUME( target_size >= current_size );
-        auto const byte_size{ target_size * sizeof( T ) };
+        auto const byte_size{ detail::aligned_block_size<alignment>( target_size * sizeof( T ) ) };
         void * p;
-        if constexpr ( alignment > alignof( std::max_align_t ) )
+        if constexpr ( alignment > detail::guaranteed_alignment )
             p = ::mi_realloc_aligned( current_address, byte_size, alignment );
         else
             p = ::mi_realloc( current_address, byte_size );
@@ -89,9 +89,9 @@ struct mimalloc_allocator
     static pointer shrink_to( pointer const current_address, size_type const current_size, size_type const target_size ) noexcept
     {
         BOOST_ASSUME( target_size <= current_size );
-        auto const byte_size{ target_size * sizeof( T ) };
+        auto const byte_size{ detail::aligned_block_size<alignment>( target_size * sizeof( T ) ) };
         void * p;
-        if constexpr ( alignment > alignof( std::max_align_t ) )
+        if constexpr ( alignment > detail::guaranteed_alignment )
             p = ::mi_realloc_aligned( current_address, byte_size, alignment );
         else
             p = ::mi_realloc( current_address, byte_size );

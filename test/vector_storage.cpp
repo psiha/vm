@@ -17,6 +17,12 @@
 #if PSI_VM_HAS_DLMALLOC
 #include <psi/vm/allocators/dlmalloc.hpp>
 #endif
+#if PSI_VM_HAS_JEMALLOC
+#include <psi/vm/allocators/jemalloc.hpp>
+#endif
+#if PSI_VM_HAS_TCMALLOC
+#include <psi/vm/allocators/tcmalloc.hpp>
+#endif
 
 #if PSI_VM_HAS_MIMALLOC
 #include <psi/vm/allocators/mimalloc.hpp>
@@ -35,7 +41,9 @@
 #include <tuple>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <numeric>
 #include <ranges>
 #include <set>
@@ -1372,6 +1380,125 @@ TEST( vector_storage, boost_containers_over_dlmalloc_allocator )
     exercise_failing_command          <dlmalloc_allocator<std::uint64_t>>();
 }
 #endif
+
+
+////////////////////////////////////////////////////////////////////////////////
+// The alignment asked of an allocator, also for a block smaller than it
+////////////////////////////////////////////////////////////////////////////////
+
+namespace
+{
+    // The compiler may take the alignment that allocate() and data() promise as
+    // given and leave out a check of it, so the address is read from a volatile.
+    template <std::uint8_t alignment>
+    bool has_alignment( void const * const p ) noexcept
+    {
+        std::uintptr_t const volatile address{ reinterpret_cast<std::uintptr_t>( p ) };
+        return address % alignment == 0;
+    }
+
+    template <std::uint8_t alignment, typename Allocator>
+    void exercise_alignment( Allocator allocator )
+    {
+        // Many blocks at once: some small blocks have the alignment by chance.
+        std::array<std::byte *, 64> blocks;
+        std::uint32_t               size{ 8 };
+        for ( auto & block : blocks )
+        {
+            block = allocator.template allocate<alignment>( size );
+            EXPECT_TRUE( has_alignment<alignment>( block ) );
+            std::memset( block, 42, size );
+        }
+        for ( std::uint32_t const new_size : { 24, 1000, 40, 8 } )
+        {
+            for ( auto & block : blocks )
+            {
+                block = ( new_size > size )
+                    ? allocator.template grow_to  <alignment>( block, size, new_size )
+                    : allocator.template shrink_to<alignment>( block, size, new_size );
+                EXPECT_TRUE( has_alignment<alignment>( block ) );
+                EXPECT_TRUE( std::ranges::all_of( block, block + 8, []( std::byte const b ) { return b == std::byte{ 42 }; } ) );
+            }
+            size = new_size;
+        }
+        for ( auto * const block : blocks )
+            allocator.template deallocate<alignment>( block, size );
+    }
+
+    template <typename Allocator>
+    void exercise_alignments( Allocator const allocator = {} )
+    {
+        exercise_alignment< 8>( allocator );
+        exercise_alignment<16>( allocator );
+        exercise_alignment<64>( allocator );
+    }
+} // anonymous namespace
+
+TEST( vector_storage, allocators_give_small_blocks_the_requested_alignment )
+{
+    exercise_alignments<crt_allocator<std::byte>>();
+#if PSI_VM_HAS_MIMALLOC
+    exercise_alignments<mimalloc_allocator<std::byte>>();
+    {
+        mi_heap_scope const scope;
+        exercise_alignments<mi_scoped_heap_allocator<std::byte>>();
+        exercise_alignments( mi_heap_allocator<std::byte>{ scope.heap() } );
+    }
+#endif
+#if PSI_VM_HAS_DLMALLOC
+    exercise_alignments<dlmalloc_allocator<std::byte>>();
+#endif
+#if PSI_VM_HAS_JEMALLOC
+    exercise_alignments<jemalloc_allocator<std::byte>>();
+#endif
+#if PSI_VM_HAS_TCMALLOC
+    exercise_alignments<tcmalloc_allocator<std::byte>>();
+#endif
+}
+
+// The element fills less than the alignment, or (after the shrink) there is none.
+TEST( vector_storage, heap_storage_data_has_the_storage_alignment_in_small_blocks )
+{
+    std::array<heap_vector<std::uint64_t, std::uint32_t, heap_options{ .alignment = 16 }>, 64> vectors;
+    for ( auto & v : vectors )
+    {
+        v.push_back( 42 );
+        EXPECT_TRUE( has_alignment<16>( v.data() ) );
+    }
+    for ( auto & v : vectors )
+    {
+        v.clear();
+        v.shrink_to_fit();
+        EXPECT_TRUE( has_alignment<16>( v.data() ) );
+    }
+}
+
+// realloc( p, 0 ) frees the block or is undefined, by allocator, so the storage itself releases it.
+TEST( vector_storage, heap_storage_shrunk_to_nothing_releases_its_block )
+{
+    auto const exercise{ []<typename Vector>( Vector v )
+    {
+        for ( auto round{ 0 }; round < 2; ++round )
+        {
+            v.push_back( 42 );
+            v.clear();
+            v.shrink_to_fit();
+            EXPECT_EQ( v.data    (), nullptr );
+            EXPECT_EQ( v.capacity(), 0U      );
+        }
+        v.push_back( 43 );
+        EXPECT_EQ( v.front(), 43U );
+    } };
+    exercise( heap_vector<std::uint64_t, std::uint32_t>{} );
+    exercise( heap_vector<std::uint64_t, std::uint32_t, heap_options{ .alignment = 16 }>{} );
+    exercise( vector<heap_storage<std::uint64_t, std::uint32_t, crt_allocator<std::byte, std::uint32_t>>>{} );
+#if PSI_VM_HAS_JEMALLOC
+    exercise( vector<heap_storage<std::uint64_t, std::uint32_t, jemalloc_allocator<std::byte, std::uint32_t>>>{} );
+#endif
+#if PSI_VM_HAS_TCMALLOC
+    exercise( vector<heap_storage<std::uint64_t, std::uint32_t, tcmalloc_allocator<std::byte, std::uint32_t>>>{} );
+#endif
+}
 
 
 ////////////////////////////////////////////////////////////////////////////////

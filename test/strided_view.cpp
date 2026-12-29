@@ -18,6 +18,7 @@
 #include <numeric>
 #include <ranges>
 #include <span>
+#include <tuple>
 #include <vector>
 //------------------------------------------------------------------------------
 namespace psi::vm
@@ -78,12 +79,13 @@ TEST( StridedView, a_mutable_lane_writes_through_to_the_entries )
 
 TEST( StridedView, the_fields_of_an_interleaved_record_carry_their_own_types )
 {
-    // A row-major record: { u16 a; u8 b; u32 c; } laid out by hand with no
-    // padding - each field is one span of its own type at its own offset.
-    static constexpr std::size_t stride  { sizeof( std::uint16_t ) + sizeof( std::uint8_t ) + sizeof( std::uint32_t ) };
+    // A row-major record laid out by hand as the compiler lays out
+    // { u16 a; u8 b; u32 c; }, with a byte of padding before c - each field is
+    // one span of its own type at its own offset.
     static constexpr std::size_t offsetA { 0 };
     static constexpr std::size_t offsetB { offsetA + sizeof( std::uint16_t ) };
-    static constexpr std::size_t offsetC { offsetB + sizeof( std::uint8_t  ) };
+    static constexpr std::size_t offsetC { offsetB + sizeof( std::uint8_t  ) + 1 };
+    static constexpr std::size_t stride  { offsetC + sizeof( std::uint32_t ) };
     static constexpr std::uint32_t rows  { 4 };
 
     std::vector<std::byte> storage( stride * rows );
@@ -192,6 +194,19 @@ TEST( StridedView, the_iterators_outlive_the_span_that_made_them )
     auto const doubled{ points.field( 0 ) | std::views::transform( []( auto const v ) { return v * 2; } ) };
     EXPECT_TRUE( std::ranges::equal( doubled, std::array<std::uint32_t, 3>{ 2, 4, 6 } ) );
 }
+
+#ifndef NDEBUG
+TEST( StridedView, a_field_that_is_not_aligned_for_its_type_is_refused )
+{
+    alignas( std::uint32_t ) std::array<std::byte, 16> storage{};
+    auto * const base{ storage.data() };
+    EXPECT_DEATH( ( strided_view<std::uint32_t>{ base, 1, 8, 2 } ), "" ); // the first field
+    EXPECT_DEATH( ( strided_view<std::uint32_t>{ base, 0, 7, 2 } ), "" ); // the second one
+
+    strided_view<std::array<std::byte, 4>> const bytes{ base, 0, 7, 2 };
+    EXPECT_DEATH( std::ignore = bytes.as<std::uint32_t>(), "" );
+}
+#endif
 
 //------------------------------------------------------------------------------
 } // namespace psi::vm

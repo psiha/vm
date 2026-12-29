@@ -138,10 +138,10 @@ struct mi_scoped_heap_allocator
     static pointer allocate( size_type const count, void const * const /*hint*/ = nullptr )
     {
         BOOST_ASSUME( count <= base::max_size() );
-        auto const byte_size{ count * sizeof( T ) };
+        auto const byte_size{ detail::aligned_block_size<alignment>( count * sizeof( T ) ) };
         void * p;
         auto * const heap{ detail::p_scoped_heap };
-        if constexpr ( alignment > alignof( std::max_align_t ) )
+        if constexpr ( alignment > detail::guaranteed_alignment )
         {
             p = heap ? ::mi_heap_malloc_aligned( heap, byte_size, alignment )
                      : ::mi_malloc_aligned( byte_size, alignment );
@@ -167,10 +167,10 @@ struct mi_scoped_heap_allocator
     [[ nodiscard ]]
     static pointer grow_to( pointer const current_address, size_type const /*current_size*/, size_type const target_size )
     {
-        auto const byte_size{ target_size * sizeof( T ) };
+        auto const byte_size{ detail::aligned_block_size<alignment>( target_size * sizeof( T ) ) };
         void * p;
         auto * const heap{ detail::p_scoped_heap };
-        if constexpr ( alignment > alignof( std::max_align_t ) )
+        if constexpr ( alignment > detail::guaranteed_alignment )
         {
             p = heap ? ::mi_heap_realloc_aligned( heap, current_address, byte_size, alignment )
                      : ::mi_realloc_aligned( current_address, byte_size, alignment );
@@ -190,10 +190,10 @@ struct mi_scoped_heap_allocator
     static pointer shrink_to( pointer const current_address, size_type const current_size, size_type const target_size ) noexcept
     {
         BOOST_ASSUME( target_size <= current_size );
-        auto const byte_size{ target_size * sizeof( T ) };
+        auto const byte_size{ detail::aligned_block_size<alignment>( target_size * sizeof( T ) ) };
         void * p;
         auto * const heap{ detail::p_scoped_heap };
-        if constexpr ( alignment > alignof( std::max_align_t ) )
+        if constexpr ( alignment > detail::guaranteed_alignment )
         {
             p = heap ? ::mi_heap_realloc_aligned( heap, current_address, byte_size, alignment )
                      : ::mi_realloc_aligned( current_address, byte_size, alignment );

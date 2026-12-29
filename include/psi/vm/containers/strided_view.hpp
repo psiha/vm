@@ -21,6 +21,10 @@
 /// width, where each field is one `strided_view` of its own type at its own byte
 /// offset. That is what the byte-offset constructor is for.
 ///
+/// The view gives out references to `T`, so each field has to be aligned for
+/// `T`: the first one, and the stride has to be a multiple of `alignof( T )`. A
+/// record array packed without padding does not have that in general.
+///
 /// A stride equal to `sizeof( T )` makes the view contiguous, in which case it
 /// carries a plain data pointer and degenerates to a `std::span` - so generic
 /// code can take one view type for both the interleaved and the contiguous
@@ -43,6 +47,8 @@
 ////////////////////////////////////////////////////////////////////////////////
 //------------------------------------------------------------------------------
 #pragma once
+
+#include <psi/vm/align.hpp>
 
 #include <boost/config_ex.hpp> // before <boost/assert.hpp>: Boost 1.92's assert.hpp uses BOOST_NORETURN without pulling <boost/config.hpp> itself
 #include <boost/assert.hpp>
@@ -164,6 +170,8 @@ public:
     {
         BOOST_ASSERT( strideBytes >= sizeof( T ) );
         BOOST_ASSERT( strideBytes <= std::numeric_limits<stride_type>::max() );
+        BOOST_ASSERT( is_aligned( base       , alignof( T ) ) );
+        BOOST_ASSERT( is_aligned( strideBytes, alignof( T ) ) );
     }
 
     /// The field at \p byteOffset into entries \p strideBytes apart, counting
