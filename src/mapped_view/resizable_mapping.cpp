@@ -88,22 +88,29 @@ resizable_mapping::map( file_handle file, size_type const mapping_size ) noexcep
 }
 
 PSI_COLD
-fallible_result<void> resizable_mapping::open( file_handle && file ) noexcept
+fallible_result<void> resizable_mapping::open( file_handle && file, storage_allocation const allocation ) noexcept
 {
     if ( !file ) [[ unlikely ]]
         return error{}; // without a file map() would map anonymous memory
     auto const file_size{ get_size( file ) };
     BOOST_ASSERT_MSG( file_size <= std::numeric_limits<size_type>::max(), "File larger than the address space" );
-    return map( std::move( file ), static_cast<size_type>( file_size ) ).as_fallible_result();
+    if ( allocation == storage_allocation::up_front )
+    {
+        if ( auto const allocated{ allocate_holes( file, file_size )() }; !allocated ) [[ unlikely ]]
+            return allocated.error();
+    }
+    auto mapped{ map( std::move( file ), static_cast<size_type>( file_size ) ) };
+    mapping_.set_storage_allocation( allocation );
+    return mapped.as_fallible_result();
 }
 
-fallible_result<void> resizable_mapping::expand( size_type const target_size, storage_allocation const allocation ) noexcept
+fallible_result<void> resizable_mapping::expand( size_type const target_size ) noexcept
 {
     auto const current_size{ mapped_size() };
     BOOST_ASSUME( target_size >= current_size );
     auto const undo{ [ & ]( error const reason ) noexcept { shrink( current_size ).ignore_failure(); return reason; } };
 
-    auto const resized{ ( ( allocation == storage_allocation::up_front ) ? extend_allocated( mapping_, current_size, target_size ) : set_size( mapping_, target_size ) )() };
+    auto const resized{ ( mapping_.allocates_up_front() ? extend_allocated( mapping_, current_size, target_size ) : set_size( mapping_, target_size ) )() };
     if ( !resized ) [[ unlikely ]]
         return undo( to_error( resized.error() ) );
     auto const mapped{ view_.expand( target_size, mapping_ )() };

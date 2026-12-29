@@ -42,6 +42,13 @@ err::fallible_result<void, error> set_size( file_handle::      reference, std::u
 // A file that is not sparse (see make_sparse()) gets storage for the bytes that
 // set_size() adds.
 inline err::fallible_result<void, error> extend_allocated( file_handle::reference const file, [[ maybe_unused ]] std::uint64_t const current_size, std::uint64_t const desired_size ) noexcept { return set_size( file, desired_size ); }
+// Nothing to do: see extend_allocated().
+inline err::fallible_result<void, error> allocate_storage( file_handle::reference, std::uint64_t /*begin*/, std::uint64_t /*end*/ ) noexcept { return err::success; }
+// Allocates storage for the holes of the file: its bytes stay what they are.
+// NTFS does that, and fails on a full disk, when the mark of make_sparse() is
+// taken from the file: for all of its holes, also those past end. The file is
+// not sparse afterwards.
+err::fallible_result<void, error> allocate_holes( file_handle::reference, std::uint64_t end ) noexcept;
 std::uint64_t                     get_size( file_handle::const_reference                             ) noexcept;
 // The bytes the filesystem has allocated to the file (AllocationSize): less than get_size() when the file is sparse and has holes.
 std::uint64_t           get_allocated_size( file_handle::const_reference                             ) noexcept;

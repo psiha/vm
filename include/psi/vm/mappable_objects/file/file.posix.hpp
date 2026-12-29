@@ -60,8 +60,8 @@ err::fallible_result<void, error>         set_size( file_handle::reference      
 // Makes a file of current_size bytes longer and allocates storage for the bytes
 // it adds, which read back as zeros: a full disk is an error of this call.
 // set_size() leaves a hole instead, and a store into a mapping of the hole
-// raises SIGBUS when the disk is full by then. A failure can leave the file
-// longer than it was.
+// raises SIGBUS when the disk is full by then. A failure leaves the file as
+// long as it was.
 // A filesystem that writes changed data to a new place (btrfs, APFS; xfs for
 // blocks shared with a copy of the file) can still run out of space when the
 // allocated bytes are written.
@@ -71,6 +71,23 @@ err::fallible_result<void, error>         set_size( file_handle::reference      
 // - elsewhere: posix_fallocate();
 // - filesystems without support for these: zeros are written.
 err::fallible_result<void, error> extend_allocated( file_handle::reference      , std::uint64_t current_size, std::uint64_t desired_size ) noexcept;
+// Allocates storage for the bytes [begin, end), of which the file has those that
+// nobody needs any more: they are what they were, or zeros. A file that ends
+// before end gets longer. A full disk is an error of this call: the file is then
+// as long as it was, and the range is a hole.
+//
+// Platform notes:
+// - macOS and filesystems without support for posix_fallocate(): zeros are
+//   written to the bytes that the file has; for the rest see extend_allocated().
+err::fallible_result<void, error> allocate_storage( file_handle::reference      , std::uint64_t        begin, std::uint64_t          end ) noexcept;
+// Allocates storage for the holes of the file up to end: its bytes stay what
+// they are. A full disk is an error of this call.
+//
+// Platform notes:
+// - Linux: fallocate(). A filesystem without support for it leaves the holes,
+//   and the call succeeds;
+// - elsewhere: the holes stay (F_PREALLOCATE only allocates past the end).
+err::fallible_result<void, error>   allocate_holes( file_handle::reference      ,                             std::uint64_t          end ) noexcept;
 #endif // POSIX impl level
 std::uint64_t                             get_size( file_handle::const_reference                                                         ) noexcept;
 // The bytes the filesystem has allocated to the file (st_blocks): less than get_size() when the file has holes.

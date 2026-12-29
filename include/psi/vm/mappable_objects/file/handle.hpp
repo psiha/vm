@@ -34,6 +34,21 @@ struct file_handle : PSI_VM_IMPL()::handle
 }; // struct file_handle
 #endif
 
+//! When the filesystem allocates storage for the bytes of a mapped file. A
+//! property of the mapping, given when the file is opened.
+enum class storage_allocation : bool
+{
+    //! When they are written back. Growth is cheap, but on a full disk a store
+    //! into the view raises SIGBUS (on Windows, for a sparse file,
+    //! EXCEPTION_IN_PAGE_ERROR), which ends the process.
+    on_write,
+    //! Before they are stored to: in the opening, for the holes that the file
+    //! has below its size, and in the growth of the size. On a full disk these
+    //! fail, as for any other reason, and a store does not. Reserved capacity
+    //! takes no disk space (on Windows only in a sparse file).
+    up_front
+};
+
 //------------------------------------------------------------------------------
 } // namespace psi::vm
 //------------------------------------------------------------------------------

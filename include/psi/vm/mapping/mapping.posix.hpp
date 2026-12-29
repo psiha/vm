@@ -19,6 +19,7 @@
 #include <psi/vm/error/error.hpp>
 #include <psi/vm/flags/mapping.posix.hpp>
 #include <psi/vm/handles/handle.posix.hpp>
+#include <psi/vm/mappable_objects/file/handle.hpp> // storage_allocation
 
 #include <utility>
 //------------------------------------------------------------------------------
@@ -54,6 +55,7 @@ struct [[ clang::trivial_abi ]] mapping
 #   if PSI_VM_FILE_USERS
         , keeps_length_for_users { std::exchange( source.keeps_length_for_users , {} ) }
 #   endif
+        , allocation_            { std::exchange( source.allocation_            , {} ) }
         , maximum_size           { std::exchange( source.maximum_size           , {} ) }
 #   ifdef __linux__
         , ephemeral_             { std::exchange( source.ephemeral_             , {} ) }
@@ -89,6 +91,10 @@ struct [[ clang::trivial_abi ]] mapping
 
     bool is_anonymous() const noexcept { return view_mapping_flags.flags & MAP_ANONYMOUS; }
 
+    //! storage_allocation::up_front: whoever makes the file longer allocates the storage.
+    [[ nodiscard ]] bool allocates_up_front() const noexcept { return allocation_ == storage_allocation::up_front; }
+    void set_storage_allocation( storage_allocation const allocation ) noexcept { allocation_ = allocation; }
+
     posix::handle::      reference underlying_file()       noexcept { return *this; }
     posix::handle::const_reference underlying_file() const noexcept { return *this; }
 
@@ -99,6 +105,7 @@ struct [[ clang::trivial_abi ]] mapping
 #   if PSI_VM_FILE_USERS
         keeps_length_for_users = std::exchange( source.keeps_length_for_users , {} );
 #   endif
+        allocation_            = std::exchange( source.allocation_            , {} );
         maximum_size           = std::exchange( source.maximum_size           , {} );
 #   ifdef __linux__
         ephemeral_             = std::exchange( source.ephemeral_             , {} );
@@ -109,16 +116,17 @@ struct [[ clang::trivial_abi ]] mapping
     // override Handle operator bool to allow for anonymous mappings
     explicit operator bool() const noexcept { return posix::handle::operator bool() || is_anonymous(); }
 
-    flags::viewing view_mapping_flags    {};
+    flags::viewing     view_mapping_flags    {};
 #if PSI_VM_FILE_USERS
     // A shrink leaves the file length alone while the file has users (see
     // mappable_objects/file/users.hpp). Fits in the padding before
     // maximum_size.
-    bool           keeps_length_for_users{};
+    bool               keeps_length_for_users{};
 #endif
-    std  ::size_t  maximum_size          {};
+    storage_allocation allocation_           {}; // (in the padding as well)
+    std  ::size_t      maximum_size          {};
 #ifdef __linux__
-    bool           ephemeral_            {}; // memfd: fd-backed but not on-disk (fits in size_t padding)
+    bool               ephemeral_            {}; // memfd: fd-backed but not on-disk (fits in size_t padding)
 #endif
 }; // struct mapping
 

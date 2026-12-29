@@ -426,9 +426,10 @@ public:
 
     void clear() noexcept;
 
-    // An insertion of one value that cannot grow the pool leaves the tree as it
-    // was; one of many values can leave some of them inserted (size() counts them).
-    storage_result map_file  ( auto file, flags::named_object_construction_policy, header_info = {} ) noexcept;
+    // storage_allocation::up_front: see mem_mapping::map_file(). An insertion of
+    // one value that cannot grow the pool leaves the tree as it was; one of many
+    // values can leave some of them inserted (size() counts them).
+    storage_result map_file  ( auto file, flags::named_object_construction_policy, header_info = {}, storage_allocation = storage_allocation::on_write ) noexcept;
     // huge_pages::yes backs the node pool with transparent huge pages where
     // the kernel allows it (see mem_mapping::map_memory()). It pays where
     // descents are bound by page walks (keys compared in the node, a pool well
@@ -1215,9 +1216,9 @@ template <> // tell vm_vector it is safe to persist nodes
 inline bool constexpr does_not_hold_addresses<bptree_base::node_placeholder>{ true };
 
 bptree_base::storage_result
-bptree_base::map_file( auto const file, flags::named_object_construction_policy const policy, header_info const hdr_info ) noexcept
+bptree_base::map_file( auto const file, flags::named_object_construction_policy const policy, header_info const hdr_info, storage_allocation const allocation ) noexcept
 {
-    auto success{ nodes_.map_file( file, policy, hdr_info.add_header<header>() )() };
+    auto success{ nodes_.map_file( file, policy, hdr_info.add_header<header>(), size_check::strict, allocation )() };
     if ( success )
     {
         update_cached_pointers();

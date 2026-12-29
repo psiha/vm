@@ -66,6 +66,11 @@ struct [[ clang::trivial_abi ]] mapping
 
     void close() noexcept { win32::handle::close(); file.close(); }
 
+    // Nothing to do and nothing to remember: a longer file gets its storage from
+    // the system, unless it is sparse, which the file itself records.
+    [[ nodiscard ]] static constexpr bool allocates_up_front() noexcept { return false; }
+    static constexpr void set_storage_allocation( storage_allocation ) noexcept {}
+
     file_handle::      reference underlying_file()       noexcept { return file; }
     file_handle::const_reference underlying_file() const noexcept { return file; }
 

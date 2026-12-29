@@ -107,6 +107,21 @@ bool make_sparse( file_handle::reference const file_handle ) noexcept
 }
 
 
+err::fallible_result<void, error> allocate_holes( file_handle::reference const file_handle, std::uint64_t /*end*/ ) noexcept
+{
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    if ( !::GetFileInformationByHandleEx( file_handle, FileAttributeTagInfo, &info, sizeof( info ) ) ) [[ unlikely ]]
+        return error{};
+    if ( ( info.FileAttributes & FILE_ATTRIBUTE_SPARSE_FILE ) == 0 ) [[ likely ]]
+        return err::success;
+    FILE_SET_SPARSE_BUFFER sparse{ .SetSparse = false };
+    DWORD bytes_returned;
+    if ( ::DeviceIoControl( file_handle, FSCTL_SET_SPARSE, &sparse, sizeof( sparse ), nullptr, 0, &bytes_returned, nullptr ) ) [[ likely ]]
+        return err::success;
+    return error{};
+}
+
+
 bool punch_hole( file_handle::reference const file_handle, std::uint64_t const offset, std::uint64_t const length ) noexcept
 {
     auto const size{ get_size( file_handle ) };

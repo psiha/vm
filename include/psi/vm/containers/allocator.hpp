@@ -29,9 +29,9 @@ namespace psi::vm
 class allocator_backing_mapping : public resizable_mapping
 {
 public:
-    err::fallible_result<std::size_t, error> open( auto const * const file_name ) noexcept
+    err::fallible_result<std::size_t, error> open( auto const * const file_name, storage_allocation const allocation = storage_allocation::on_write ) noexcept
     {
-        if ( auto const opened{ resizable_mapping::open( file_name )() }; !opened )
+        if ( auto const opened{ resizable_mapping::open( file_name, allocation )() }; !opened )
             return opened.error();
         return std::size_t{ mapped_size() };
     }
