@@ -56,6 +56,58 @@ PSI_WARNING_MSVC_DISABLE( 5030 ) // unrecognized attribute
 ///             when asked for by name.
 enum struct key_sort_algo : std::uint8_t { pdq, radix };
 
+/// Compile-time erasure policy for the sort/merge utilities and, through the
+/// comparator opt-in trait, the sorted containers.
+enum struct comparator_erasure : std::uint8_t
+{
+    never,    ///< fully typed, monomorphic codegen at every call site
+    allowed,  ///< attempt type erasure when the internal heuristics deem it a win
+    preferred,///< the least code: type-erase every comparator of the caller's own
+              ///< over a key that permits it (see always), and sort anything
+              ///< else as never does, but keys that order as unsigned integers
+              ///< (sort_key) with one sort for both orders. The standard
+              ///< comparators keep their typed sorts: there are at most two of
+              ///< them per key type, and they are several times faster. With a
+              ///< projection they count as comparators of the caller's own
+    always    ///< type-erase unconditionally, regardless of the comparator's size:
+              ///< for callers that want no per-comparator-type instantiation of
+              ///< the algorithm. The comparator's size says nothing about whether
+              ///< erasure pays: the typical case is a cold call site sorting a very
+              ///< common key type (e.g. a span of integers) with a custom
+              ///< comparator, where the one shared erased-comparator instantiation
+              ///< for that key type beats a new pdqsort instantiation per
+              ///< comparator, whatever the comparator's size. Requires a scalar,
+              ///< register-passable key (the erased predicate takes keys by
+              ///< value) - anything else is a compile error, never a silent
+              ///< fallback to the typed instantiation.
+}; // enum struct comparator_erasure
+
+/// The erasure policy of a sort that is not given one: preferred in a translation
+/// unit compiled for size, never in any other. GCC and Clang (clang-cl too) say
+/// so with __OPTIMIZE_SIZE__, for -Os and -Oz (/O1 and /Os). MSVC says nothing, so
+/// there it is never. A function that is compiled for size by an attribute, in a
+/// translation unit that is not, names comparator_erasure::preferred itself. A sort
+/// that has to be fast in a translation unit compiled for size names never. For code
+/// that imports the library as a module, the flags of the module's build count.
+///
+/// The value can differ between the translation units of one program, so it is
+/// only ever the default template argument of the functions that the user calls,
+/// and they hand it on as a template argument. A function whose code depends on
+/// it is then a different function, with a name of its own, for each value. Any
+/// other use would give one function two definitions, of which the linker keeps
+/// one. (The one definition rule asks for equal default arguments too, but a
+/// default argument leaves nothing in the object code. An inline function of the
+/// user's own that relies on the default in both kinds of translation unit has
+/// two definitions; the linker keeps either, and both sort alike.)
+static constexpr comparator_erasure default_comparator_erasure
+{
+#ifdef __OPTIMIZE_SIZE__
+    comparator_erasure::preferred
+#else
+    comparator_erasure::never
+#endif
+};
+
 // The internals have a namespace of their own rather than detail: each
 // platform's implementation namespace (psi::vm::win32, psi::vm::posix, both
 // inline) has a detail too, so wherever one of those has been declared - a
@@ -127,7 +179,10 @@ concept sort_key =
 /// algorithm (and argsort's index type) ahead of it.
 ///
 /// Each order has its own worker per (algorithm, key width), so a program
-/// carries only the code of the orders it uses.
+/// carries only the code of the orders it uses. With
+/// comparator_erasure::preferred, the default of a build for size, or always, a
+/// descending sort is an ascending one and a reversal of the result: a program
+/// that uses both orders then has about half the code.
 ///
 /// Keys that are in the order already are only read, whatever their type, width
 /// and number: other threads may read them during the sort, and read-only memory
@@ -255,27 +310,48 @@ namespace key_sort_detail
         return static_cast<std::size_t>( std::unique( first, last ) - first );
     }
 
+    // Whether both orders are to share one sort.
+    template <comparator_erasure Erasure>
+    bool constexpr one_sort_for_both_orders{ Erasure == comparator_erasure::preferred || Erasure == comparator_erasure::always };
+
+    // The descending sort_uints that shares the sort of the ascending one.
+    template <key_sort_algo Algo, std::unsigned_integral U>
+    [[ gnu::noinline, gnu::sysv_abi ]]
+    std::size_t sort_uints_and_reverse( std::span<U> const keys, bool const unique ) noexcept( key_sort_nothrow<Algo> )
+    {
+        auto const kept{ sort_uints<Algo>( keys, unique ) };
+        std::reverse( keys.data(), keys.data() + kept );
+        return kept;
+    }
+
     // Sorts the keys as the unsigned integers of their size. Whether there is
     // anything to do is found out before the storage is handed to the worker:
     // the hand-over can write to it too (see reuse_storage_as). On keys that are
     // not in order the check ends at the first one out of place.
-    template <key_sort_algo Algo, key_order Order, sort_key T>
+    template <key_sort_algo Algo, key_order Order, comparator_erasure Erasure, sort_key T>
     std::size_t sort_as_uints( std::span<T> const keys, bool const unique ) noexcept( key_sort_nothrow<Algo> )
     {
         using uint_t = key_uint_t<T>;
         using order  = worker_order<Order>;
         if ( keys.size() < 2 )
             return keys.size();
+        auto const worker{ []( std::span<uint_t> const uints, bool const uniq ) noexcept( key_sort_nothrow<Algo> )
+        {
+            if constexpr ( is_descending<Order> && one_sort_for_both_orders<Erasure> )
+                return sort_uints_and_reverse<Algo>( uints, uniq );
+            else
+                return sort_uints<Algo, order>( uints, uniq );
+        } };
         auto const in_order{ are_in_order<order, uint_t>( keys.data(), keys.size(), unique ) };
         if constexpr ( std::is_same_v<T, uint_t> )
         {
-            return in_order ? keys.size() : sort_uints<Algo, order>( keys, unique );
+            return in_order ? keys.size() : worker( keys, unique );
         }
         else
         {
             auto const kept
             {
-                [ keys, unique, in_order ]() noexcept( key_sort_nothrow<Algo> )
+                [ keys, unique, in_order, worker ]() noexcept( key_sort_nothrow<Algo> )
                 {
                     if ( in_order )
                         return keys.size();
@@ -292,7 +368,7 @@ namespace key_sort_detail
 
                         ~keys_restorer() noexcept { std::ignore = reuse_storage_as<T>( uints, size ); }
                     } const restorer{ reuse_storage_as<uint_t>( keys.data(), keys.size() ), keys.size() };
-                    return sort_uints<Algo, order>( std::span<uint_t>{ restorer.uints, restorer.size }, unique );
+                    return worker( std::span<uint_t>{ restorer.uints, restorer.size }, unique );
                 }()
             };
             // The key's promise to order as its unsigned reading (see

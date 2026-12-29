@@ -182,13 +182,15 @@ namespace key_sort_detail
 /// std::greater<> is passed (see key_order), by pdqsort unless radix is asked
 /// for. Not stable - which is not observable: keys that compare equal have
 /// the same object representation. Keys that are in the order already, equal
-/// neighbours included, are only read.
+/// neighbours included, are only read. Erasure picks between the fastest
+/// descending sort and the least code for both orders (see comparator_erasure and
+/// key_order); it changes nothing for an ascending one.
 /// noexcept for pdq; for radix only where allocation cannot fail
 /// (PSI_NOEXCEPT_EXCEPT_BADALLOC).
-template <key_sort_algo Algo = key_sort_algo::pdq, sort_key T, key_order Order = std::less<>>
+template <key_sort_algo Algo = key_sort_algo::pdq, comparator_erasure Erasure = default_comparator_erasure, sort_key T, key_order Order = std::less<>>
 void sort_keys( std::span<T> const keys, Order = {} ) noexcept( key_sort_detail::key_sort_nothrow<Algo> )
 {
-    std::ignore = key_sort_detail::sort_as_uints<Algo, Order>( keys, false );
+    std::ignore = key_sort_detail::sort_as_uints<Algo, Order, Erasure>( keys, false );
 }
 
 /// Sorts the keys as sort_keys does, in the given order, and moves the first
@@ -196,10 +198,10 @@ void sort_keys( std::span<T> const keys, Order = {} ) noexcept( key_sort_detail:
 /// does; returns how many keys that is. The keys past that count are left
 /// with unspecified values. Keys that are in the order already and all
 /// different are only read.
-template <key_sort_algo Algo = key_sort_algo::pdq, sort_key T, key_order Order = std::less<>>
+template <key_sort_algo Algo = key_sort_algo::pdq, comparator_erasure Erasure = default_comparator_erasure, sort_key T, key_order Order = std::less<>>
 [[ nodiscard ]] std::size_t sort_unique_keys( std::span<T> const keys, Order = {} ) noexcept( key_sort_detail::key_sort_nothrow<Algo> )
 {
-    return key_sort_detail::sort_as_uints<Algo, Order>( keys, true );
+    return key_sort_detail::sort_as_uints<Algo, Order, Erasure>( keys, true );
 }
 
 /// Sorts and deduplicates a contiguous container of keys and truncates it to
@@ -208,11 +210,11 @@ template <key_sort_algo Algo = key_sort_algo::pdq, sort_key T, key_order Order =
 /// standard and psi::vm containers, whose shrinking resize neither allocates
 /// nor constructs, but a property of the container rather than one checked
 /// here - resize() is noexcept for none of them, as growing allocates.
-template <key_sort_algo Algo = key_sort_algo::pdq, std::ranges::contiguous_range Keys, key_order Order = std::less<>>
+template <key_sort_algo Algo = key_sort_algo::pdq, comparator_erasure Erasure = default_comparator_erasure, std::ranges::contiguous_range Keys, key_order Order = std::less<>>
 requires( sort_key<std::ranges::range_value_t<Keys>> && requires( Keys & keys ) { keys.resize( std::ranges::size( keys ) ); } )
 void sort_unique_keys( Keys & keys, Order const order = {} ) noexcept( key_sort_detail::key_sort_nothrow<Algo> )
 {
-    auto const kept{ sort_unique_keys<Algo>( std::span<std::ranges::range_value_t<Keys>>{ keys }, order ) };
+    auto const kept{ sort_unique_keys<Algo, Erasure>( std::span<std::ranges::range_value_t<Keys>>{ keys }, order ) };
     keys.resize( static_cast<std::ranges::range_size_t<Keys>>( kept ) );
 }
 

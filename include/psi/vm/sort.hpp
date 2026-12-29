@@ -50,25 +50,6 @@ namespace psi::vm
 {
 //------------------------------------------------------------------------------
 
-/// Compile-time erasure policy for the sort/merge utilities and, through the
-/// comparator opt-in trait, the sorted containers.
-enum struct comparator_erasure : std::uint8_t
-{
-    never,  ///< fully typed, monomorphic codegen at every call site
-    allowed,///< attempt type erasure when the internal heuristics deem it a win
-    always  ///< type-erase unconditionally, regardless of the comparator's size:
-            ///< for callers that want no per-comparator-type instantiation of
-            ///< the algorithm. The comparator's size says nothing about whether
-            ///< erasure pays: the typical case is a cold call site sorting a very
-            ///< common key type (e.g. a span of integers) with a custom
-            ///< comparator, where the one shared erased-comparator instantiation
-            ///< for that key type beats a new pdqsort instantiation per
-            ///< comparator, whatever the comparator's size. Requires a scalar,
-            ///< register-passable key (the erased predicate takes keys by
-            ///< value) - anything else is a compile error, never a silent
-            ///< fallback to the typed instantiation.
-}; // enum struct comparator_erasure
-
 /// Comparator opt-in trait: a comparator type carrying
 /// `static constexpr bool allow_comparator_erasure{ true };` selects
 /// comparator_erasure::allowed wherever the containers sort or merge with it;
@@ -165,14 +146,19 @@ namespace detail
     bool constexpr erasure_applies{ !can_be_passed_in_reg<Comparator> && erasable_key<Key> };
 
     /// Whether a sort/merge with the given policy goes through the erased
-    /// worker. `always` is deterministic: it depends on the key only and is a
-    /// compile error when the key cannot be erased.
+    /// worker. `preferred` leaves out the standard comparators, and those that do
+    /// not accept constant keys (one that takes a Key &), which the erased
+    /// predicate cannot call. `always` is deterministic: it depends on the key
+    /// only and is a compile error when the key cannot be erased.
     template <comparator_erasure Erasure, typename Comparator, typename Key>
     bool constexpr erases{ []
     {
         static_assert( Erasure != comparator_erasure::always || erasable_key<Key>,
                        "comparator_erasure::always requires a scalar, register-passable key type" );
-        return Erasure == comparator_erasure::always || ( Erasure == comparator_erasure::allowed && erasure_applies<Comparator, Key> );
+        return
+            Erasure == comparator_erasure::always ||
+            ( Erasure == comparator_erasure::preferred && erasable_key<Key> && !is_direct_comparator<Comparator, Key> && std::is_invocable_v<Comparator const &, Key const &, Key const &> ) ||
+            ( Erasure == comparator_erasure::allowed   && erasure_applies<Comparator, Key> );
     }() };
 
     // Out-of-line pdqsort entries for the type-erased comparator path. The
@@ -358,7 +344,7 @@ constexpr void sort( It const first, It const last, Comparator const & __restric
         {
             if !consteval
             {
-                key_sort_detail::sort_as_uints<key_sort_algo::pdq, key_sort_detail::order_of<Comparator, key_t>>( std::span<key_t>{ std::to_address( first ), std::to_address( last ) }, false );
+                key_sort_detail::sort_as_uints<key_sort_algo::pdq, key_sort_detail::order_of<Comparator, key_t>, Erasure>( std::span<key_t>{ std::to_address( first ), std::to_address( last ) }, false );
                 return;
             }
         }
@@ -418,7 +404,7 @@ template <comparator_erasure Erasure = comparator_erasure::never, sort_partition
         {
             if !consteval
             {
-                auto const kept_count{ key_sort_detail::sort_as_uints<key_sort_algo::pdq, key_sort_detail::order_of<Comparator, value_t>>( std::span<value_t>{ std::to_address( first ), std::to_address( last ) }, true ) };
+                auto const kept_count{ key_sort_detail::sort_as_uints<key_sort_algo::pdq, key_sort_detail::order_of<Comparator, value_t>, Erasure>( std::span<value_t>{ std::to_address( first ), std::to_address( last ) }, true ) };
                 return first + static_cast<std::iter_difference_t<It>>( kept_count );
             }
         }

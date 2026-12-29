@@ -305,7 +305,10 @@ class sort_keys_typed : public ::testing::Test {};
 using key_types = ::testing::Types<std::uint8_t, std::uint16_t, strong_u16, std::uint32_t, std::uint64_t, other_unsigned, strong_u32, high_low_pair, biased_i32, biased_f32, biased_f64>;
 TYPED_TEST_SUITE( sort_keys_typed, key_types );
 
-template <key_sort_algo Algo, typename T, key_order Order = std::less<>>
+// Every build tests a descending sort of its own (never) and the one that
+// reverses the result of the ascending sort (preferred).
+
+template <key_sort_algo Algo, typename T, key_order Order = std::less<>, comparator_erasure Erasure = comparator_erasure::never>
 void check_sort_keys()
 {
     std::uint64_t seed{ 1 };
@@ -315,7 +318,7 @@ void check_sort_keys()
         auto       actual  { make_input<T>( s, n, ++seed ) };
         auto       expected{ actual };
         std::stable_sort( expected.begin(), expected.end(), reference_order<Order> );
-        sort_keys<Algo>( std::span{ actual }, Order{} );
+        sort_keys<Algo, Erasure>( std::span{ actual }, Order{} );
         EXPECT_TRUE( same_bytes( actual, expected ) ) << "shape " << static_cast<int>( s ) << ", n " << n;
     }
 }
@@ -337,18 +340,24 @@ TYPED_TEST( sort_keys_typed, radix_agrees_with_std_stable_sort )
 TYPED_TEST( sort_keys_typed, pdq_descending_agrees_with_std_stable_sort_reversed )
 {
     if constexpr ( sort_key<TypeParam> )
+    {
         check_sort_keys<key_sort_algo::pdq, TypeParam, std::greater<>>();
+        check_sort_keys<key_sort_algo::pdq, TypeParam, std::greater<>, comparator_erasure::preferred>();
+    }
 }
 
 #if PSI_VM_HAS_INTEGER_SORT
 TYPED_TEST( sort_keys_typed, radix_descending_agrees_with_std_stable_sort_reversed )
 {
     if constexpr ( sort_key<TypeParam> )
+    {
         check_sort_keys<key_sort_algo::radix, TypeParam, std::greater<>>();
+        check_sort_keys<key_sort_algo::radix, TypeParam, std::greater<>, comparator_erasure::preferred>();
+    }
 }
 #endif
 
-template <key_sort_algo Algo, typename T, key_order Order = std::less<>>
+template <key_sort_algo Algo, typename T, key_order Order = std::less<>, comparator_erasure Erasure = comparator_erasure::never>
 void check_sort_unique_keys()
 {
     std::uint64_t seed{ 1'000 };
@@ -366,18 +375,18 @@ void check_sort_unique_keys()
         }
 
         auto actual{ input };
-        auto const kept{ sort_unique_keys<Algo>( std::span{ actual }, Order{} ) };
+        auto const kept{ sort_unique_keys<Algo, Erasure>( std::span{ actual }, Order{} ) };
         EXPECT_EQ( kept, expected.size() ) << "shape " << static_cast<int>( s ) << ", n " << n;
         actual.resize( kept );
         EXPECT_TRUE( same_bytes( actual, expected ) ) << "shape " << static_cast<int>( s ) << ", n " << n;
 
         auto truncated{ input };
-        sort_unique_keys<Algo>( truncated, Order{} );
+        sort_unique_keys<Algo, Erasure>( truncated, Order{} );
         EXPECT_TRUE( same_bytes( truncated, expected ) ) << "std::vector, shape " << static_cast<int>( s ) << ", n " << n;
 
         heap_vector<T, std::uint32_t> heap_truncated;
         heap_truncated.append_range( input );
-        sort_unique_keys<Algo>( heap_truncated, Order{} );
+        sort_unique_keys<Algo, Erasure>( heap_truncated, Order{} );
         EXPECT_TRUE( std::ranges::equal( heap_truncated, expected, equivalent<T> ) ) << "heap_vector, shape " << static_cast<int>( s ) << ", n " << n;
     }
 }
@@ -399,14 +408,20 @@ TYPED_TEST( sort_keys_typed, radix_unique_agrees_with_std_sort_and_unique )
 TYPED_TEST( sort_keys_typed, pdq_unique_descending_agrees_with_std_sort_reversed_and_unique )
 {
     if constexpr ( sort_key<TypeParam> )
+    {
         check_sort_unique_keys<key_sort_algo::pdq, TypeParam, std::greater<>>();
+        check_sort_unique_keys<key_sort_algo::pdq, TypeParam, std::greater<>, comparator_erasure::preferred>();
+    }
 }
 
 #if PSI_VM_HAS_INTEGER_SORT
 TYPED_TEST( sort_keys_typed, radix_unique_descending_agrees_with_std_sort_reversed_and_unique )
 {
     if constexpr ( sort_key<TypeParam> )
+    {
         check_sort_unique_keys<key_sort_algo::radix, TypeParam, std::greater<>>();
+        check_sort_unique_keys<key_sort_algo::radix, TypeParam, std::greater<>, comparator_erasure::preferred>();
+    }
 }
 #endif
 
@@ -414,7 +429,7 @@ TYPED_TEST( sort_keys_typed, radix_unique_descending_agrees_with_std_sort_revers
 // ends the test with an access violation. The counts are on both sides of the
 // sizes at which pdqsort changes its method (24 and 128 keys) and of radix's
 // smallest one (1000).
-template <key_sort_algo Algo, typename T, key_order Order>
+template <key_sort_algo Algo, typename T, key_order Order, comparator_erasure Erasure = comparator_erasure::never>
 void check_keys_in_order_are_only_read()
 {
     using uint_t = key_sort_detail::key_uint_t<T>;
@@ -441,10 +456,10 @@ void check_keys_in_order_are_only_read()
             std::construct_at( &keys[ i ], key_at( i ) );
         ASSERT_TRUE( protect( pages, size, read_only ).succeeded() );
 
-        sort_keys<Algo>( keys, Order{} );
+        sort_keys<Algo, Erasure>( keys, Order{} );
         if ( run_length == 1 )
         {
-            EXPECT_EQ( sort_unique_keys<Algo>( keys, Order{} ), n );
+            EXPECT_EQ( sort_unique_keys<Algo, Erasure>( keys, Order{} ), n );
         }
         for ( std::size_t i{ 0 }; i < n; ++i )
             ASSERT_TRUE( equivalent( keys[ i ], key_at( i ) ) ) << "key " << i << " of " << n;
@@ -459,6 +474,7 @@ TYPED_TEST( sort_keys_typed, pdq_only_reads_keys_that_are_in_order )
     {
         check_keys_in_order_are_only_read<key_sort_algo::pdq, TypeParam, std::less   <>>();
         check_keys_in_order_are_only_read<key_sort_algo::pdq, TypeParam, std::greater<>>();
+        check_keys_in_order_are_only_read<key_sort_algo::pdq, TypeParam, std::greater<>, comparator_erasure::preferred>();
     }
 }
 
@@ -469,6 +485,7 @@ TYPED_TEST( sort_keys_typed, radix_only_reads_keys_that_are_in_order )
     {
         check_keys_in_order_are_only_read<key_sort_algo::radix, TypeParam, std::less   <>>();
         check_keys_in_order_are_only_read<key_sort_algo::radix, TypeParam, std::greater<>>();
+        check_keys_in_order_are_only_read<key_sort_algo::radix, TypeParam, std::greater<>, comparator_erasure::preferred>();
     }
 }
 #endif
@@ -865,11 +882,17 @@ void check_sort( Comparator const comp, MakeKey const make_key_of )
 {
     for ( auto const n : sizes )
     {
-        auto actual  { make_sort_input<Key>( n, make_key_of ) };
-        auto expected{ actual };
+        auto const input{ make_sort_input<Key>( n, make_key_of ) };
+        auto expected{ input };
         std::stable_sort( expected.begin(), expected.end(), comp );
+
+        auto actual{ input };
         vm::sort<comparator_erasure::never, Partitioning>( actual.begin(), actual.end(), comp );
         EXPECT_TRUE( same_bytes( actual, expected ) ) << "n " << n;
+
+        actual = input;
+        vm::sort<comparator_erasure::preferred, Partitioning>( actual.begin(), actual.end(), comp );
+        EXPECT_TRUE( same_bytes( actual, expected ) ) << "preferred, n " << n;
     }
 }
 
@@ -976,6 +999,33 @@ TEST( sort, an_erased_comparator_may_have_const_and_reference_members )
     std::vector<int> values{ 15, 9, 6, 14, 10 };
     vm::sort<comparator_erasure::always>( values, by_modulo );
     EXPECT_EQ( values, ( std::vector<int>{ 14, 15, 9, 10, 6 } ) );
+}
+
+// preferred erases a comparator of the caller's own, whatever its size, where the
+// key permits it, and takes any other sort as never does.
+TEST( sort, the_preferred_erasure_leaves_out_standard_comparators_and_class_keys )
+{
+    constexpr auto preferred{ comparator_erasure::preferred };
+    using by_low_byte     = decltype( []( std::uint32_t const l, std::uint32_t const r ) noexcept { return std::uint8_t( l ) < std::uint8_t( r ); } );
+    using class_key_order = decltype( []( wide_key const &, wide_key const & ) noexcept { return false; } );
+
+    static_assert(  detail::erases<preferred, by_low_byte         , std::uint32_t> );
+    static_assert( !detail::erases<preferred, std::less<>         , std::uint32_t> );
+    static_assert( !detail::erases<preferred, std::ranges::greater, int          > );
+    static_assert( !detail::erases<preferred, std::less<int>      , int          > );
+    static_assert( !detail::erases<preferred, std::less<>         , wide_key     > );
+    static_assert( !detail::erases<preferred, class_key_order     , wide_key     > );
+
+    // a comparator that takes no constant keys keeps its typed sort
+    auto const by_mutable_reference{ []( int & l, int & r ) noexcept { return l > r; } };
+    static_assert( !detail::erases<preferred, decltype( by_mutable_reference ), int> );
+    std::vector<int> integers{ 1, 3, 2 };
+    vm::sort<preferred>( integers.begin(), integers.end(), by_mutable_reference );
+    EXPECT_EQ( integers, ( std::vector<int>{ 3, 2, 1 } ) );
+
+    std::vector<std::uint32_t> values{ 0x103, 0x201, 0x302 };
+    vm::sort<preferred>( values, by_low_byte{} );
+    EXPECT_EQ( values, ( std::vector<std::uint32_t>{ 0x201, 0x302, 0x103 } ) );
 }
 
 constexpr int first_of_a_sorted_array() noexcept
@@ -1268,8 +1318,11 @@ TEST( sort_unique, a_descending_order_agrees_with_std_sort_and_unique )
         auto expected{ actual };
         std::sort( expected.begin(), expected.end(), std::greater<>{} );
         expected.erase( std::unique( expected.begin(), expected.end() ), expected.end() );
-        sort_unique( actual, std::ranges::greater{} );
+        auto from_ascending{ actual };
+        sort_unique<comparator_erasure::never>( actual, std::ranges::greater{} );
         EXPECT_EQ( actual, expected ) << "n " << n;
+        sort_unique<comparator_erasure::preferred>( from_ascending, std::ranges::greater{} );
+        EXPECT_EQ( from_ascending, expected ) << "preferred, n " << n;
     }
 }
 

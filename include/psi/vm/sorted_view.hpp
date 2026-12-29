@@ -48,8 +48,8 @@ namespace psi::vm
 /// sort_keys does, where two keys are the same key when they spell the same
 /// unsigned integer, as sort_unique_keys takes it. Any other order is sorted by
 /// vm::sort with the comparator, which a comparator with state has to be passed
-/// in for.
-template <key_sort_algo Algo = key_sort_algo::pdq, bool Unique = false, typename T, typename Comparator, typename Scratch>
+/// in for. Erasure is that of either sort (see comparator_erasure).
+template <key_sort_algo Algo = key_sort_algo::pdq, bool Unique = false, comparator_erasure Erasure = default_comparator_erasure, typename T, typename Comparator, typename Scratch>
 requires(
     ( sort_key<std::remove_const_t<T>> && std::same_as<Comparator, std::less<>> ) ||
     ( Algo == key_sort_algo::pdq && std::copy_constructible<std::remove_const_t<T>> )
@@ -77,16 +77,16 @@ requires(
     [[ maybe_unused ]] auto const sort{ [ & ]( std::span<key_t> const range )
     {
         if constexpr ( natural_keys )
-            sort_keys<Algo>( range );
+            sort_keys<Algo, Erasure>( range );
         else
-            vm::sort( range.begin(), range.end(), comp );
+            vm::sort<Erasure>( range.begin(), range.end(), comp );
     } };
     [[ maybe_unused ]] auto const sort_unique{ [ & ]( std::span<key_t> const range )
     {
         if constexpr ( natural_keys )
-            return sort_unique_keys<Algo>( range );
+            return sort_unique_keys<Algo, Erasure>( range );
         else
-            return static_cast<std::size_t>( vm::sort_unique( range.begin(), range.end(), comp ) - range.begin() );
+            return static_cast<std::size_t>( vm::sort_unique<Erasure>( range.begin(), range.end(), comp ) - range.begin() );
     } };
 
     if ( keys.is_sorted() && ( !Unique || keys.is_unique() ) )
