@@ -24,6 +24,8 @@
 
 #include <boost/assert.hpp>
 
+#include "../mapped_view/view_report.hpp"
+
 #ifdef __linux__
 #   include "../allocation/expand_linux.hpp" // pmd_span
 #   include <sys/mman.h>
@@ -161,6 +163,9 @@ void mem_mapping::move_into_memory( std::size_t const mapped_size )
 {
     auto const carried_size{ get_sizes().data_offset + live_size_ };
     BOOST_ASSUME( carried_size <= mapped_size );
+
+    detail::growth_report const report{ view_ };
+
     auto       file_view   { std::move( view_    ) };
     auto       file_mapping{ std::move( mapping_ ) };
     if ( auto const mapped{ map( {}, mapped_size ) }; !mapped ) [[ unlikely ]]

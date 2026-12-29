@@ -48,6 +48,50 @@ inline MEMORY_BASIC_INFORMATION query_vm( void const * const address ) noexcept
     return mbi;
 }
 
+/// Calls `apply( address, size )`, a system call that returns whether it
+/// succeeded, for a range that may consist of several adjacent views.
+///
+/// FlushViewOfFile() and VirtualProtect() only accept a range that lies within
+/// a *single* view (or allocation): handed one that crosses into the next they
+/// do nothing and fail with ERROR_INVALID_ADDRESS. A mapping grown in place is
+/// exactly such a chain of views (try_placeholder_section_expand() maps the
+/// extra pages as a separate one), although its span is perfectly contiguous to
+/// read and write through.
+///
+/// A mapping that was never grown in place is a single view, so the whole range
+/// is tried first: no queries at all in the common case. A chain rejects that
+/// call up front (measured for chains of 2 to 8 views: never a partial success),
+/// so the walk cannot miss a piece.
+///
+/// query_vm() never reports two views as one region, even where their state and
+/// protection match, which makes it the boundary oracle for that walk.
+[[ nodiscard ]]
+inline bool for_each_view( std::byte * address, std::size_t size, auto const apply ) noexcept
+{
+    if ( apply( address, size ) ) [[ likely ]]
+        return true;
+    if ( ::GetLastError() != ERROR_INVALID_ADDRESS )
+        return false; // a genuine failure on a single view, not a chain
+
+    while ( size )
+    {
+        auto const info{ query_vm( address ) };
+        auto const offset_into_region{ static_cast<std::size_t>( address - static_cast<std::byte const *>( info.BaseAddress ) ) };
+        BOOST_ASSERT( info.RegionSize > offset_into_region );
+        auto const in_this_view{ std::min<std::size_t>( size, info.RegionSize - offset_into_region ) };
+        // query_vm() cannot fail for an address inside a live mapping (it
+        // asserts) but it is not worth risking a non-terminating loop in a
+        // durability primitive should that ever stop holding.
+        if ( !in_this_view ) [[ unlikely ]]
+            return false;
+        if ( !apply( address, in_this_view ) ) [[ unlikely ]]
+            return false;
+        address += in_this_view;
+        size    -= in_this_view;
+    }
+    return true;
+}
+
 /// Query the MEM_RESERVE placeholder (if any) at the given address.
 /// Returns the placeholder size, or 0 if no suitable placeholder exists.
 [[ nodiscard ]]

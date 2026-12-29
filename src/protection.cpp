@@ -11,6 +11,8 @@
 ///
 ////////////////////////////////////////////////////////////////////////////////
 //------------------------------------------------------------------------------
+#include "allocation/expand_win32.hpp"
+
 #include <psi/vm/protection.hpp>
 
 #ifdef _WIN32
@@ -43,8 +45,17 @@ protection const read_write{ protection::rw          };
 err::void_or_error<error> protect( void * const region_begin, std::size_t const region_size, std::underlying_type_t<protection> const access_flags ) noexcept
 {
 #ifdef _WIN32
-    DWORD previous_flags;
-    if ( ::VirtualProtect( region_begin, region_size, access_flags, &previous_flags ) )
+    auto const protect_view
+    {
+        [ = ]( std::byte * const address, std::size_t const size ) noexcept
+        {
+            // the pages of a copy-on-write view refuse PAGE_READWRITE
+            auto const copy_on_write{ ( access_flags == rw ) && ( detail::query_vm( address ).AllocationProtect & ( PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY ) ) };
+            DWORD previous_flags;
+            return ::VirtualProtect( address, size, copy_on_write ? PAGE_WRITECOPY : access_flags, &previous_flags ) != false;
+        }
+    };
+    if ( detail::for_each_view( static_cast<std::byte *>( region_begin ), region_size, protect_view ) )
 #else
     if ( ::mprotect( region_begin, region_size, static_cast<int>( access_flags ) ) == 0 )
 #endif
