@@ -146,6 +146,20 @@ void bptree_base::assign_nodes_to_free_pool( node_slot::value_type const startin
         free( n );
 }
 
+PSI_COLD
+void bptree_base::free_chain( node_slot first ) noexcept
+{
+    while ( first )
+    {
+        auto &     nd  { node( first ) };
+        auto const next{ nd.right };
+        if ( next )
+            unlink_right( nd );
+        free( nd );
+        first = next;
+    }
+}
+
 bptree_base::node_slot::value_type bptree_base::used_number_of_nodes() const noexcept
 {
     return nodes_.size() - hdr().free_node_count_ - nodes_released();
@@ -980,7 +994,7 @@ bptree_base::bptree_base( bptree_base const & source )
 ////////////////////////////////////////////////////////////////////////////////
 
 PSI_COLD
-bptree_base::commit_plan bptree_base::commit_begin( bptree_base & target ) const noexcept
+bptree_base::commit_plan bptree_base::commit_begin( bptree_base & target ) const
 {
     if ( !nodes_.has_attached_storage() || !target.nodes_.has_attached_storage() )
         return { false, 0 };
@@ -1035,7 +1049,7 @@ void bptree_base::commit_copy_range( bptree_base & target, node_slot::value_type
 }
 
 PSI_COLD
-void bptree_base::commit_to( bptree_base & target ) const noexcept
+void bptree_base::commit_to( bptree_base & target ) const
 {
     auto const plan{ commit_begin( target ) };
     if ( !plan.proceed )
