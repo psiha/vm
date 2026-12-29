@@ -26,21 +26,11 @@
 //------------------------------------------------------------------------------
 #pragma once
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstring>
-#include <memory>  // start_lifetime_as
-#include <new>
 #include <type_traits>
-
-#ifdef __has_builtin
-#   if __has_builtin( __builtin_is_implicit_lifetime )
-#       define PSI_VM_HAS_IMPLICIT_LIFETIME_BUILTIN 1
-#   endif
-#endif
-#ifndef PSI_VM_HAS_IMPLICIT_LIFETIME_BUILTIN
-#   define PSI_VM_HAS_IMPLICIT_LIFETIME_BUILTIN 0
-#endif
 //------------------------------------------------------------------------------
 namespace psi::vm
 {
@@ -90,20 +80,9 @@ struct erased_ref_predicate
     // comparators, and can_be_passed_in_reg requires full triviality — a
     // pointer-sized trivially-copyable comparator with a non-trivial (e.g.
     // reference-member-deleted) default constructor is erased yet fits here.
-    // Implicit-lifetime-ness makes the memcpy in inline_thunk create the
-    // object (aggregates — even with reference members — and anything with a
-    // trivial eligible copy constructor + trivial destructor qualify; that is
-    // every trivially copyable comparator in practice, so the fallback for
-    // pre-__builtin_is_implicit_lifetime compilers accepts all of them).
-    template <typename Pred>
-#if PSI_VM_HAS_IMPLICIT_LIFETIME_BUILTIN
-    static bool constexpr implicit_lifetime{ __builtin_is_implicit_lifetime( Pred ) };
-#else
-    static bool constexpr implicit_lifetime{ true };
-#endif
     template <typename Pred>
     static bool constexpr stored_inline{
-        std::is_trivially_copyable_v<Pred> && implicit_lifetime<Pred>
+        std::is_trivially_copyable_v<Pred>
      && sizeof ( Pred ) <= sizeof ( void const * )
      && alignof( Pred ) <= alignof( void const * )
     };
@@ -137,30 +116,15 @@ private:
         [[ clang::noescape ]] void const * __restrict const pp, // holds the Pred VALUE, not an address
         Key const left, Key const right
     ) noexcept {
-        // Implicit-lifetime reconstitution of the Pred stored in pp's own
-        // storage (see the stored_inline gate) — no default constructor
-        // required (reference-member aggregates have it deleted). Prefer
-        // start_lifetime_as (not yet in this MS STL — feature-tested), else
-        // bit_cast for the exact-size case: both stay in registers, while the
-        // memcpy+launder dance (kept only for the sub-pointer-size remainder)
-        // is known to still trip optimizers into an actual stack round-trip.
-#ifdef __cpp_lib_start_lifetime_as
-        // un-restrict first: &pp is pointer-to-__restrict-pointer, which does
-        // not convert to (const) void * (clang rejects the qualification
-        // conversion — broke the Linux libstdc++ build, where the feature
-        // macro is defined, while MS STL without it took the bit_cast path).
-        void const * const slot{ pp };
-        return static_cast<bool>( ( *std::start_lifetime_as<Pred>( &slot ) )( left, right ) );
-#else
-        if constexpr ( sizeof( Pred ) == sizeof( pp ) ) {
-            return static_cast<bool>( std::bit_cast<Pred>( pp )( left, right ) );
-        } else {
-            alignas( Pred ) std::byte buf[ sizeof( Pred ) ];
-            void const * const slot{ pp }; // un-restricted, as above
-            std::memcpy( buf, &slot, sizeof( Pred ) );
-            return static_cast<bool>( ( *std::launder( reinterpret_cast<Pred const *>( buf ) ) )( left, right ) );
-        }
-#endif
+        // The bytes of the Pred are the first ones of the slot (see bind).
+        // bit_cast needs no default constructor, which a Pred with a reference
+        // or a const member does not have. std::start_lifetime_as is no
+        // alternative: libstdc++ 16 does not compile it for a class with a
+        // const member, e.g. a lambda that captured a const variable by copy.
+        void const * const slot{ pp }; // &pp would be a pointer to a __restrict pointer, which does not convert to void const *
+        std::array<std::byte, sizeof( Pred )> bytes;
+        std::memcpy( bytes.data(), &slot, sizeof( bytes ) );
+        return static_cast<bool>( std::bit_cast<Pred>( bytes )( left, right ) );
     }
 }; // erased_ref_predicate
 

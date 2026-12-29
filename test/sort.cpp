@@ -949,6 +949,35 @@ TEST( sort, erasure_always_erases_a_register_comparator )
     EXPECT_TRUE( std::ranges::is_sorted( halves ) );
 }
 
+// A comparator no larger than a pointer is passed to the erased sort by value.
+// One that captured a const variable by copy has a const member, one that
+// captured by reference may have a reference member.
+TEST( sort, an_erased_comparator_may_have_const_and_reference_members )
+{
+    std::vector<int> const ranks{ 5, 3, 4, 1, 2, 0 };
+    std::vector<int> const sorted_by_rank{ 5, 3, 4, 1, 2, 0 };
+
+    auto const * const pointer{ ranks.data() };
+    int          const modulus{ static_cast<int>( ranks.size() ) + 1 };
+    auto const by_pointer  { [ pointer ]( int const a, int const b ) noexcept { return pointer[ a ] < pointer[ b ]; } };
+    auto const by_reference{ [ &       ]( int const a, int const b ) noexcept { return ranks.data()[ a ] < ranks.data()[ b ]; } };
+    auto const by_modulo   { [ modulus ]( int const a, int const b ) noexcept { return a % modulus < b % modulus; } };
+    static_assert( erased_ref_predicate<int>::stored_inline<decltype( by_pointer   )> );
+    static_assert( erased_ref_predicate<int>::stored_inline<decltype( by_reference )> );
+    static_assert( erased_ref_predicate<int>::stored_inline<decltype( by_modulo    )> && sizeof( by_modulo ) < sizeof( void * ) );
+
+    std::vector<int> indices{ 0, 1, 2, 3, 4, 5 };
+    vm::sort<comparator_erasure::always>( indices, by_pointer );
+    EXPECT_EQ( indices, sorted_by_rank );
+    std::ranges::sort( indices );
+    vm::sort<comparator_erasure::always>( indices, by_reference );
+    EXPECT_EQ( indices, sorted_by_rank );
+
+    std::vector<int> values{ 15, 9, 6, 14, 10 };
+    vm::sort<comparator_erasure::always>( values, by_modulo );
+    EXPECT_EQ( values, ( std::vector<int>{ 14, 15, 9, 10, 6 } ) );
+}
+
 constexpr int first_of_a_sorted_array() noexcept
 {
     int values[]{ 3, 1, 2 };
