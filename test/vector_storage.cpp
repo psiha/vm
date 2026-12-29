@@ -261,6 +261,89 @@ TEST( vector_storage, fc_vector_is_fixed_storage_alias )
     EXPECT_TRUE( std::ranges::equal( moved, std::views::iota( 0, 32 ) ) );
 }
 
+namespace
+{
+    // Without a cached capacity the storage is a pointer and a size, and the
+    // capacity is what the allocator says the block can hold, with or without
+    // elements in it.
+    template <typename Vector>
+    void check_uncached_capacity()
+    {
+        static_assert( sizeof( Vector ) == sizeof( void * ) + sizeof( typename Vector::size_type ) );
+
+        auto const make{ []( std::uint32_t const i )
+        {
+            if constexpr ( std::is_same_v<typename Vector::value_type, std::string> )
+                return std::string( 40, static_cast<char>( 'a' + i % 26 ) );
+            else
+                return i;
+        } };
+        auto const holds{ [ & ]( Vector const & v, std::uint32_t const count )
+        {
+            if ( v.size() != count )
+                return false;
+            for ( std::uint32_t i{ 0 }; i < count; ++i )
+                if ( v[ i ] != make( i ) )
+                    return false;
+            return true;
+        } };
+
+        Vector v;
+        EXPECT_EQ( v.capacity(), 0U );
+        v.reserve( 100 );
+        EXPECT_GE( v.capacity(), 100U );
+        auto const * const block{ v.data() };
+        for ( std::uint32_t i{ 0 }; i < 100; ++i )
+            v.push_back( make( i ) );
+        EXPECT_EQ  ( v.data(), block ); // all of it fits the reserved block
+        v.reserve( 10 );
+        EXPECT_EQ  ( v.data(), block );
+        EXPECT_TRUE( holds( v, 100 ) );
+
+        v.clear();
+        EXPECT_GE( v.capacity(), 100U );
+        v.push_back( make( 0 ) );
+        EXPECT_EQ( v.data(), block );
+        for ( std::uint32_t i{ 1 }; i < 1000; ++i )
+            v.push_back( make( i ) );
+        EXPECT_TRUE( holds( v, 1000 ) );
+
+        Vector copy{ v };
+        EXPECT_TRUE( holds( copy, 1000 ) );
+        Vector assigned;
+        assigned = v; // copy and swap
+        EXPECT_TRUE( holds( assigned, 1000 ) );
+        Vector moved{ std::move( copy ) };
+        EXPECT_TRUE( holds( moved, 1000 ) );
+        EXPECT_EQ  ( copy.capacity(), 0U );
+        copy = std::move( moved );
+        EXPECT_TRUE( holds( copy, 1000 ) );
+        copy.swap( moved );
+        EXPECT_TRUE( holds( moved, 1000 ) );
+        EXPECT_TRUE( copy.empty() );
+
+        v.resize( 3 );
+        v.shrink_to_fit();
+        EXPECT_TRUE( holds( v, 3 ) );
+        v.clear();
+        v.shrink_to_fit();
+        EXPECT_TRUE( v.empty() );
+        v.push_back( make( 0 ) );
+        EXPECT_TRUE( holds( v, 1 ) );
+    }
+} // anonymous namespace
+
+TEST( vector_storage, heap_storage_without_a_cached_capacity )
+{
+    static constexpr heap_options uncached{ .cache_capacity = false };
+
+    check_uncached_capacity<heap_vector<std::uint32_t, std::size_t, uncached>>();
+    check_uncached_capacity<heap_vector<std::string  , std::size_t, uncached>>();
+    // an element counting allocator
+    check_uncached_capacity<vector<heap_storage<std::uint32_t, std::size_t, crt_allocator<std::uint32_t>, uncached>>>();
+    check_uncached_capacity<vector<heap_storage<std::string  , std::size_t, crt_allocator<std::string  >, uncached>>>();
+}
+
 
 ////////////////////////////////////////////////////////////////////////////////
 // dlmalloc allocator (the CMake option PSI_VM_DLMALLOC)

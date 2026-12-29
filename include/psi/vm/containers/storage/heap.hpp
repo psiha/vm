@@ -531,7 +531,9 @@ public:
         }
         else
         {
-            return empty() ? size_type{} : usable_capacity( size_ );
+            // The block's, not the elements': a block without elements (after
+            // reserve() or clear()) has its capacity too.
+            return p_array_ ? usable_capacity( size_ ) : size_type{};
         }
     }
 
