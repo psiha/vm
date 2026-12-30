@@ -16,7 +16,6 @@
 //------------------------------------------------------------------------------
 #pragma once
 
-#include <algorithm>
 #include <concepts>
 #include <cstdint>
 #include <limits>
@@ -54,7 +53,8 @@ struct geometric_growth
     {
         using wide_t = std::common_type_t<T, std::uint64_t>;
         auto const grown{ static_cast<wide_t>( current_capacity ) * num / den };
-        return std::max( target_size, static_cast<T>( std::min<wide_t>( grown, ceiling ) ) );
+        auto const clamped{ static_cast<T>( grown < ceiling ? grown : ceiling ) };
+        return clamped > target_size ? clamped : target_size;
     }
 
     [[ nodiscard ]] explicit constexpr operator bool() const noexcept { return num != den; }

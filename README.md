@@ -51,6 +51,7 @@ The container system is built on a single **`vector<Storage, Growth>`** class te
 | Storage | Description |
 |---------|-------------|
 | `heap_storage<T>` | Heap-allocated array with pluggable allocator (default: `mimalloc` on Windows/macOS, `crt` on Linux). Supports `heap_options` for capacity caching, geometric growth, and alignment |
+| `thin_storage<T, sz_t, Header>` | One pointer wide: the size, and optionally a header of yours, are in front of the elements in the same heap block; the capacity is the allocator's usable size. Null while there is no block |
 | `fixed_storage<T, N>` | Inline (stack) array with compile-time capacity bound. Configurable overflow handler |
 | `sbo_hybrid<T, N>` | Small Buffer Optimization: inline stack buffer with automatic heap spill on overflow. Three compile-time union-based layout modes (*embedded*, *compact*, *compact_lsb*). All layouts are trivially relocatable when T is |
 | `vm_storage<T>` | Persistent storage via memory-mapped files or shared memory, with configurable headers, COW cloning, and kernel-level in-place expansion |
@@ -61,6 +62,7 @@ The container system is built on a single **`vector<Storage, Growth>`** class te
 | Alias | Definition | Description |
 |-------|-----------|-------------|
 | `heap_vector<T>` | `= vector<heap_storage<T>>` | Heap-allocated vector. Unlike `std::vector`, supports in-place expansion via allocator `expand` / `_expand` / `mi_expand` — avoids the double-allocation + element-wise move inherent to `std::vector`'s limited allocator interface. Works with all element types |
+| `thin_vector<T, sz_t, Header>` | `= vector<thin_storage<T, sz_t, Header>>` | A vector that takes one pointer in its owner, for vectors of which there are many, most of them empty or short. `containers/fwd.hpp` names it, and `box<T>` (a heap-held value), for elements that are only declared |
 | `fc_vector<T, N>` | `= vector<fixed_storage<T, N>>` | Fixed-capacity inline vector (`inplace_vector`-like) |
 | `vm_vector<T>` | `= vector<vm_storage<T>>` | VM-backed persistent vector with exact-fit growth (`{1,1}`). Supports file-backed and anonymous mappings, COW cloning, and kernel-level in-place expansion via `mremap` / placeholders / `mach_vm_remap` |
 | `mmap_threshold_vector<T, sz_t, threshold>` | `= vector<mmap_threshold_storage<T, sz_t, threshold>>` | Heap block below the threshold, its own mapping above it (see `storage/mmap_threshold.hpp` for when that pays) |
@@ -218,7 +220,7 @@ Such a configure:
 - compiles one source file, `src/containers/errors.cpp`;
 - sets no compiler or linker flag, global definition or standard library, so Clang on Linux keeps whichever standard library the project uses. The target itself asks for C++23.
 
-The target also defines the allocation overcommit policy macros, unless the project uses the build options of `psiha/build`, which define them already. Set `PSI_MALLOC_OVERCOMMIT_POLICY` (`Disabled`, `Partial` or `Full`) before adding psi.vm to choose a policy other than the platform's default.
+The target also defines the allocation overcommit policy macros, unless the project uses the build options of `psiha/build`, which define them already. Set `PSI_MALLOC_OVERCOMMIT_POLICY` (`Disabled`, `Partial` or `Full`) before adding psi.vm to choose a policy other than the platform's default. A failed allocation throws `std::bad_alloc`, but under `Full` it ends the program with a message.
 
 Some headers need a library that this configure does not provide. The project has to supply it:
 
@@ -234,6 +236,7 @@ Some headers need a library that this configure does not provide. The project ha
 include/psi/vm/
 ├── allocators/             Allocator backends
 │   ├── allocator_base.hpp  N2045 V2 CRTP base (allocation_command, allocate_at_least, resize)
+│   ├── default_allocator.hpp default_allocator (what the containers use unless told otherwise)
 │   ├── crt.hpp             CRT malloc/realloc allocator
 │   ├── mimalloc.hpp        Microsoft mimalloc allocator
 │   ├── mi_scoped_heap.hpp  Scoped-heap allocator (pooled allocation with bulk free)
@@ -243,11 +246,15 @@ include/psi/vm/
 ├── containers/
 │   ├── storage/            Storage backends for vector<Storage>
 │   │   ├── heap.hpp        heap_storage (heap-allocated, pluggable allocator)
+│   │   ├── thin.hpp        thin_storage (heap block holding its own size and a header)
 │   │   ├── mmap_threshold.hpp mmap_threshold_storage (heap block below a size threshold, a mapping above)
 │   │   ├── fixed.hpp       fixed_storage (inline, compile-time capacity)
 │   │   └── sbo_hybrid.hpp  sbo_hybrid (inline buffer + heap spill, 3 layout modes)
+│   ├── fwd.hpp             Declarations of vector, thin_vector and box
+│   ├── box.hpp             box<T> (one value on the heap, copied with its owner)
 │   ├── vector.hpp          vector<Storage, Growth> unified template
 │   ├── heap_vector.hpp     heap_vector<T> type alias (= vector<heap_storage<T>>)
+│   ├── thin_vector.hpp     thin_vector<T> type alias (= vector<thin_storage<T>>)
 │   ├── fc_vector.hpp       fc_vector<T,N> type alias (= vector<fixed_storage<T,N>>)
 │   ├── vm_vector.hpp       vm_vector<T> (memory-mapped storage)
 │   ├── small_vector.hpp    small_vector<T,N> type alias (= vector<sbo_hybrid<T,N>>)

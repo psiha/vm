@@ -36,6 +36,7 @@
 #include <psi/build/attributes.hpp>
 
 #include <boost/assert.hpp>
+#include <boost/config_ex.hpp> // BOOST_ASSUME
 
 #include <algorithm> // std::max
 #include <cstddef>
@@ -94,14 +95,12 @@ namespace detail
     template <typename T>
     inline constexpr std::uint8_t safe_alignof_v{ alignof( std::conditional_t<( requires { sizeof( T ); } ), T, std::max_align_t> ) };
 
+    // Reports a failed allocation. The Full overcommit policy lets callers be
+    // noexcept, so there it ends the program with a message instead of throwing.
 #if PSI_MALLOC_OVERCOMMIT != PSI_OVERCOMMIT_Full
     [[ noreturn ]] PSI_COLD void throw_bad_alloc();
 #else
-    [[ noreturn ]] PSI_COLD inline void throw_bad_alloc() noexcept
-    {
-        BOOST_ASSERT_MSG( false, "Unexpected allocation failure" );
-        std::unreachable();
-    }
+    [[ noreturn ]] PSI_COLD void throw_bad_alloc() noexcept;
 #endif
 
     // An allocation_command without nothrow_allocation could not expand or
@@ -146,6 +145,27 @@ namespace detail
         else
             assert_length_error();
     }
+
+    //! Frees a block unless release() is called: for the time in which the
+    //! construction of what goes into the block can throw.
+    template <typename Allocator, std::uint8_t alignment>
+    class [[ nodiscard ]] block_guard
+    {
+    public:
+        using pointer   = typename Allocator::pointer;
+        using size_type = typename Allocator::size_type;
+
+        block_guard( Allocator & allocator, pointer const block, size_type const size ) noexcept : allocator_{ allocator }, block_{ block }, size_{ size } {}
+        block_guard( block_guard const & ) = delete;
+        ~block_guard() { if ( block_ ) allocator_.template deallocate<alignment>( block_, size_ ); }
+
+        void release() noexcept { block_ = nullptr; }
+
+    private:
+        Allocator & allocator_;
+        pointer     block_;
+        size_type   size_;
+    }; // class block_guard
 } // namespace detail
 
 // Concept: does the allocator provide try_expand(ptr, size) -> bool?

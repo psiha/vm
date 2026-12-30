@@ -59,6 +59,8 @@ set( vm_test_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/attributed_span.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/b+tree.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/b+tree_space.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/box.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/containers_fwd.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/cow.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/detail_namespace.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/discard.cpp"
@@ -79,6 +81,7 @@ set( vm_test_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/small_vector.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/sort.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/strided_vector.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thin_vector.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/vector.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/vector_storage.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/vm_vector.cpp"
@@ -133,6 +136,8 @@ if ( MSVC AND NOT CLANG_CL )
 endif()
 if ( NOT MSVC OR CLANG_CL ) #:wat: msvc fails to find the pch file in release builds!?
 	target_precompile_headers( vm_unit_tests REUSE_FROM psi_vm )
+	# It tests that a header needs no other.
+	set_source_files_properties( "${CMAKE_CURRENT_SOURCE_DIR}/containers_fwd.cpp" PROPERTIES SKIP_PRECOMPILE_HEADERS ON )
 endif()
 
 set_target_properties(

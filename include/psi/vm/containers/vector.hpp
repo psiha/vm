@@ -10,6 +10,7 @@
 /// Usage:
 ///   vector<vm_storage<T>>                      → vm_vector<T>
 ///   vector<heap_storage<T, crt_allocator<T>>>  → heap_vector<T>
+///   vector<thin_storage<T>>                    → thin_vector<T>
 ///   vector<fixed_storage<T, N>>                → fc_vector<T, N>
 ///   vector<sbo_hybrid<T, N>>                   → small_vector<T, N>
 ///
@@ -237,6 +238,9 @@ consteval bool vector_destroys_elements() noexcept {
 ///     bool storage_try_expand_capacity(size_type) noexcept
 ///     void storage_shrink_to_fit() noexcept
 ///     void swap(Storage &) noexcept
+///     T* storage_init_like(Storage const &) (for a storage that holds more than
+///         the elements: storage_init() for the size of the other storage, with
+///         the rest copied from it)
 ///
 /// A gsl::Owner (it owns the elements it views), so clang warns, as it does for
 /// the standard containers, when a gsl::Pointer (a std::span, an
@@ -255,6 +259,7 @@ class [[ nodiscard, clang::trivial_abi, gsl::Owner( typename Storage::value_type
 
 public:
     using psi_vm_vector_tag      = void; // tag for constraining free comparison operators
+    using storage_type           = storage_t; // what the converting constructor takes
     using value_type             = typename storage_t::value_type;
     using size_type              = typename storage_t::size_type;
     using       pointer          = value_type       *;
@@ -415,6 +420,14 @@ private:
         {
             std::uninitialized_value_construct_n( gcc_dse_workaround( this->data() ), this->size() );
         }
+    }
+
+    // The copy constructor's: copies other's elements to dst, this vector's
+    // still uninitialized elements.
+    constexpr void copy_construct_elements( vector const & other, value_type * const dst )
+    {
+        try { std::uninitialized_copy_n( other.data(), other.size(), dst ); }
+        catch( ... ) { storage_t::storage_free(); throw; }
     }
 
 public:
@@ -915,9 +928,34 @@ public:
     reference emplace_back( Args &&...args )
     {
         auto const current_size{ this->size() };
-        // Use storage_grow_to (with Growth policy) directly — this is the
-        // amortized-O(1) append path that gets geometric headroom.
-        auto const data{ this->storage_grow_to( checked_sum( current_size, 1 ) ) };
+        value_type * data;
+        if constexpr ( arguments_can_be_elements<Args...>() )
+        {
+            if constexpr ( can_be_passed_in_reg<value_type> )
+            {
+                detached_element element{ std::forward<Args>( args )... };
+                return emplace_back( std::move( element.value ) );
+            }
+            else
+            if ( current_size == this->capacity() ) [[ unlikely ]]
+            {
+                if ( current_size )
+                    return emplace_back_to_full( std::forward<Args>( args )... );
+                data = this->storage_grow_to( size_type{ 1 } );
+            }
+            else
+            {
+                // (storage_grow_to() would ask for the capacity again)
+                this->storage_inc_size();
+                data = this->data();
+            }
+        }
+        else
+        {
+            // Use storage_grow_to (with Growth policy) directly — this is the
+            // amortized-O(1) append path that gets geometric headroom.
+            data = this->storage_grow_to( checked_sum( current_size, 1 ) );
+        }
         auto & placeholder{ data[ current_size ] };
         try {
             return construct_at( placeholder, std::forward<Args>( args )... );
@@ -973,6 +1011,11 @@ public:
                 return make_iterator( this->size() - 1 );
             }
         }
+        if constexpr ( arguments_can_be_elements<Args...>() )
+        {
+            detached_element element{ std::forward<Args>( args )... };
+            return emplace( position, std::move( element.value ) );
+        }
         auto const iter{ make_space_for_insert( position, 1 ) };
         // Placement-construct vs assign into the made-room slot, matching the
         // state shift_elements_right left it in:
@@ -994,7 +1037,7 @@ public:
         else if ( is_raw_gap_slot( iter ) )
             construct_at( *iter, std::forward<Args>( args )... );
         else
-            *iter = { std::forward<Args>( args )... };
+            *iter = value_type( std::forward<Args>( args )... );
         return iter;
     }
 
@@ -1090,14 +1133,14 @@ public:
     //! <b>Complexity</b>: Linear to n.
     iterator insert( const_iterator const position, size_type const n, param_const_ref x )
     {
+        value_type const value( x ); // x can be an element
         auto const iter{ make_space_for_insert( position, n ) };
         if constexpr ( construct_whole_gap<value_type>() ) // see emplace()
-            std::uninitialized_fill_n( iter, n, x );
+            std::uninitialized_fill_n( iter, n, value );
         else
         {
             // the gap = moved-from (live) husks followed by raw storage past the old end
             auto const live{ live_gap_size( iter, n ) };
-            value_type const & value{ x };
             std::fill_n( iter, live, value );
             std::uninitialized_fill_n( iter + live, n - live, value );
         }
@@ -1444,6 +1487,8 @@ public:
         if ( target_size <= current_size ) [[ unlikely ]] {
             return data();
         }
+        if constexpr ( std::is_lvalue_reference_v<U> && std::is_copy_constructible_v<value_type> ) // it can be an element
+            return grow_to( target_size, value_type( default_value ) );
         auto const data{ grow_to( target_size, no_init ) };
         auto const uninitialized_space_begin{ &data[ current_size ] };
         auto const uninitialized_space_size { target_size - current_size };
@@ -1490,6 +1535,32 @@ public:
     void shrink_by( size_type const delta ) noexcept { shrink_to( this->size() - delta ); }
 
 private:
+    // Whether an argument for a new element can be, or be a part of, an element
+    // of this vector: growing and shifting change it, so the new element has to
+    // be made before them. An rvalue is the call's own ([res.on.arguments]).
+    template <typename ... Args>
+    static consteval bool arguments_can_be_elements() noexcept { return ( std::is_lvalue_reference_v<Args> || ... ) && std::is_move_constructible_v<value_type>; }
+
+    // A new element that is not in the vector yet.
+    struct detached_element
+    {
+        template <typename ... Args>
+        explicit detached_element( Args && ... args ) { construct_at( value, std::forward<Args>( args )... ); }
+        detached_element( detached_element const & ) = delete;
+        ~detached_element() { std::destroy_at( &value ); }
+
+        union { value_type value; };
+    }; // struct detached_element
+
+    // The growth moves the elements, so what is made from them is made first.
+    template <typename ... Args>
+    PSI_COLD [[ gnu::noinline ]]
+    reference emplace_back_to_full( Args && ... args )
+    {
+        detached_element element{ std::forward<Args>( args )... };
+        return emplace_back( std::move( element.value ) );
+    }
+
     void verify_iterator( [[ maybe_unused ]] const_iterator const iter ) const noexcept
     {
         BOOST_ASSERT( iter >= begin() );
@@ -1575,11 +1646,13 @@ public:
         {
             std::memcpy( static_cast<void *>( this ), &other, sizeof( *this ) );
         }
+        else if constexpr ( requires { storage_t::storage_init_like( other ); } )
+        {
+            copy_construct_elements( other, storage_t::storage_init_like( other ) );
+        }
         else if ( other.size() )
         {
-            auto * dst{ storage_t::storage_init( other.size() ) };
-            try { std::uninitialized_copy_n( other.data(), other.size(), dst ); }
-            catch( ... ) { storage_t::storage_free(); throw; }
+            copy_construct_elements( other, storage_t::storage_init( other.size() ) );
         }
     }
 
