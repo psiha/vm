@@ -27,6 +27,7 @@
 
 #include <algorithm> // max
 #include <cstring> // memcpy, memcmp
+#include <utility> // exchange
 
 //------------------------------------------------------------------------------
 namespace psi::vm
@@ -48,12 +49,10 @@ map
 
 BOOST_ATTRIBUTES( BOOST_EXCEPTIONLESS, BOOST_RESTRICTED_FUNCTION_L1 )
 #ifdef _WIN32
-void unmap( mapped_span view, std::size_t trailing_placeholder_size ) noexcept;
+void unmap( mapped_span view, std::size_t extent ) noexcept;
 #else
 void unmap( mapped_span view );
 #endif
-
-void unmap_partial( mapped_span range ) noexcept;
 //------------------------------------------------------------------------------
 
 
@@ -82,139 +81,127 @@ template <bool read_only>
 void basic_mapped_view<read_only>::do_unmap() noexcept
 {
 #ifdef _WIN32
-    vm::unmap( reinterpret_cast<mapped_span const &>( static_cast<span const &>( *this ) ), 0 );
+    vm::unmap( reinterpret_cast<mapped_span const &>( static_cast<span const &>( *this ) ), std::exchange( extent_, 0 ) );
 #else
     vm::unmap( reinterpret_cast<mapped_span const &>( static_cast<span const &>( *this ) ) );
 #endif
 }
 
 
-namespace
+template <bool read_only>
+void basic_mapped_view<read_only>::shrink( std::size_t const target_size ) noexcept
 {
-    void do_shrink( mapped_span const view, std::size_t const target_size ) noexcept
+    // avoid syscalls
+    // TODO:
+    //  - check&document userland wrapper (munmap, UnmapViewOfFile...) behaviours WRT this on all targets
+    //  - reconsider where to put this check
+    // Every whole page past the new end: the page the view ends in goes
+    // too when the new end lies in an earlier one.
+    auto * const address { const_cast<std::byte *>( this->data() ) };
+    auto   const new_size{ align_up( target_size , commit_granularity ) };
+    auto   const old_size{ align_up( this->size(), commit_granularity ) };
+    static_cast<span &>( *this ) = { address, target_size };
+    if ( new_size != old_size )
     {
-        // avoid syscalls
-        // TODO:
-        //  - check&document userland wrapper (munmap, UnmapViewOfFile...) behaviours WRT this on all targets
-        //  - reconsider where to put this check
-        // Every whole page past the new end: the page the view ends in goes
-        // too when the new end lies in an earlier one.
-        auto const begin{ align_up( view.data() + target_size, commit_granularity ) };
-        auto const end  { align_up( view.data() + view.size(), commit_granularity ) };
-        if ( begin != end )
-            unmap_partial({ begin, end });
+        mapped_span const lost{ address + new_size, old_size - new_size };
+#   ifdef _WIN32
+        detail::report_unmapped( lost );
+        free_behind( old_size );
+#   else
+        vm::unmap( lost );
+#   endif
     }
+}
 
 #ifdef _WIN32
-    template <typename View>
-    BOOST_NOINLINE
-    fallible_result<void>
-    expand_windows_adjacent_or_remap
-    (
-        View        &       view,
-        std::size_t   const target_size,
-        mapping     &       original_mapping,
-        std::size_t * const trailing_placeholder_size
-    ) noexcept
+template <bool read_only> BOOST_NOINLINE
+fallible_result<void>
+basic_mapped_view<read_only>::expand( std::size_t const target_size, mapping & original_mapping ) noexcept
+{
+    auto const current_address{ const_cast<std::byte *>( this->data() ) };
+    auto const current_size   {                          this->size()   };
+
+    detail::growth_report const report{ *this, target_size };
+
+    // Fast path: what the view needs is already mapped. (Its last page is,
+    // without a question to the system.)
+    std::size_t mapped_size{ align_up( current_size, commit_granularity ) };
+    if ( mapped_size < target_size )
+        mapped_size = detail::mapped_extent( current_address, current_size );
+    if ( mapped_size >= target_size ) [[ likely ]]
     {
-        using span = typename View::span;
+        static_cast<span &>( *this ) = { current_address, target_size };
+        return err::success;
+    }
 
-        auto const current_address    { const_cast<std::byte *>( view.data() ) };
-        auto const current_size       {                          view.size()   };
-        auto const kernel_current_size{ align_up( current_size, reserve_granularity ) };
-
-        if ( kernel_current_size >= target_size ) [[ likely ]]
+    // Another view can begin only at an allocation granule. Behind a view that
+    // ends inside of one (it cannot be written, see windows_mmap()) it would
+    // leave a hole: such a view has to be mapped anew.
+    if ( is_aligned( mapped_size, reserve_granularity ) ) [[ likely ]]
+    {
+        auto const additional_size{ target_size - mapped_size };
+        // Step 1a: into the address space reserved behind the view.
+        if
+        (
+            ( extent_ > mapped_size ) &&
+            detail::try_placeholder_section_expand
+            (
+                original_mapping.get(),
+                current_address,
+                mapped_size,
+                align_up( additional_size, reserve_granularity ),
+                extent_ - mapped_size,
+                original_mapping.view_mapping_flags.page_protection
+            )
+        )
         {
-            static_cast<span &>( view ) = { current_address, target_size };
+            static_cast<span &>( *this ) = { current_address, target_size };
             return err::success;
         }
 
-        auto const additional_tail_size{ target_size - kernel_current_size };
-        auto const tail_target_address { current_address + kernel_current_size };
-
-        // Step 1b: try to extend in-place by mapping additional pages adjacent.
-        auto const new_address
+        // Step 1b: behind the view, where that is free.
+        auto const added
         {
             windows_mmap
             (
                 original_mapping,
-                tail_target_address,
-                additional_tail_size,
-                kernel_current_size,
+                current_address + mapped_size,
+                additional_size,
+                mapped_size,
                 original_mapping.view_mapping_flags,
                 original_mapping.is_file_based() ? mapping_object_type::file : mapping_object_type::memory
-            ).data()
+            )
         };
-
-        if ( new_address ) [[ likely ]]
+        if ( added.data() ) [[ likely ]]
         {
-            if ( current_address != nullptr ) [[ likely ]]
-            {
-                BOOST_ASSUME( new_address == current_address + kernel_current_size );
-                static_cast<span &>( view ) = { current_address, target_size };
-            }
-            else
-            {
-                static_cast<span &>( view ) = { static_cast<std::byte *>( new_address ), target_size };
-            }
+            static_cast<span &>( *this ) = { current_address ? current_address : added.data(), target_size };
+            extent_ = target_size;
             return err::success;
         }
-
-        // Step 2a: overreserve section map and track trailing placeholder (extendable view only).
-        if ( trailing_placeholder_size )
-        {
-            if ( auto * const base{ detail::overreserve_section_map(
-                original_mapping.get(),
-                target_size,
-                0,
-                original_mapping.view_mapping_flags.page_protection
-            ) } )
-            {
-                if ( current_address )
-                {
-                    if ( original_mapping.view_mapping_flags.is_cow() )
-                        std::memcpy( base, current_address, current_size );
-                    else
-                        BOOST_ASSERT_MSG( std::memcmp( base, current_address, current_size ) == 0, "View expansion garbled data." );
-                    vm::unmap( { current_address, current_size }, *trailing_placeholder_size );
-                }
-                static_cast<span &>( view ) = { base, target_size };
-                *trailing_placeholder_size  = align_up( target_size, reserve_granularity );
-                return err::success;
-            }
-        }
-
-        // Step 2b: plain remap fallback.
-        auto remapped_span{ view.map( original_mapping, 0, target_size )() };
-        if ( !remapped_span )
-            return remapped_span.error();
-
-        if ( original_mapping.view_mapping_flags.is_cow() )
-        {
-            std::memcpy( const_cast<std::byte *>( remapped_span->data() ), view.data(), view.size() );
-        }
-        else
-        {
-            BOOST_ASSERT_MSG( std::memcmp( remapped_span->data(), view.data(), view.size() ) == 0, "View expansion garbled data." );
-        }
-
-        view = std::move( *remapped_span );
-        return err::success;
     }
-#endif
-} // anonymous namespace
 
-template <bool read_only>
-void basic_mapped_view<read_only>::shrink( std::size_t const target_size ) noexcept
-{
-    do_shrink( reinterpret_cast<mapped_span const &>( static_cast<span const &>( *this ) ), target_size );
-    static_cast<span &>( *this ) = { this->data(), target_size };
+    // Step 2: map all of it elsewhere, with as much address space again reserved
+    // behind it where that is possible.
+    basic_mapped_view moved;
+    if ( auto * const base{ detail::overreserve_section_map( original_mapping.get(), target_size, 0, original_mapping.view_mapping_flags.page_protection ) } )
+    {
+        moved = adopt( { base, target_size }, align_up( target_size, reserve_granularity ) );
+    }
+    else
+    {
+        auto remapped{ map( original_mapping, 0, target_size )() };
+        if ( !remapped )
+            return remapped.error();
+        moved = std::move( *remapped );
+    }
+    if ( original_mapping.view_mapping_flags.is_cow() )
+        std::memcpy( const_cast<std::byte *>( moved.data() ), current_address, current_size );
+    else
+        BOOST_ASSERT_MSG( std::memcmp( moved.data(), current_address, current_size ) == 0, "View expansion garbled data." );
+    *this = std::move( moved );
+    return err::success;
 }
-
-#ifdef _WIN32
-std::size_t mem_region_size( void * const address ) noexcept;
-#endif
-
+#else // POSIX
 template <bool read_only> BOOST_NOINLINE
 fallible_result<void>
 basic_mapped_view<read_only>::expand( std::size_t const target_size, mapping & original_mapping ) noexcept
@@ -237,7 +224,7 @@ basic_mapped_view<read_only>::expand( std::size_t const target_size, mapping & o
     // Each platform has its own optimal strategy:
     //   Linux:  mremap (atomic, relocating, COW-safe)
     //   macOS:  adjacent mmap hint → mach_vm_remap fallback
-    //   Windows: adjacent section view → new section view fallback
+    //   Windows: has a function of its own (above)
     //--------------------------------------------------------------------------
 
 #if defined( __linux__ )
@@ -282,11 +269,8 @@ basic_mapped_view<read_only>::expand( std::size_t const target_size, mapping & o
     }
     return error_t{};
 
-#else // Windows + macOS: try adjacent mapping, then fallback
+#else // macOS: try adjacent mapping, then fallback
 
-#   ifdef _WIN32
-    return expand_windows_adjacent_or_remap( *this, target_size, original_mapping, nullptr );
-#   else // macOS
     auto const additional_tail_size{ target_size - kernel_current_size };
     auto const tail_target_address { current_address + kernel_current_size };
 
@@ -358,9 +342,46 @@ basic_mapped_view<read_only>::expand( std::size_t const target_size, mapping & o
 
     *this = std::move( *remapped_span );
     return err::success;
-#   endif
-#endif // platform
+#endif // __linux__
 }
+#endif // platform
+
+#ifdef _WIN32
+template <bool read_only>
+basic_mapped_view<read_only> basic_mapped_view<read_only>::adopt( span const view, std::size_t const trailing_placeholder_size ) noexcept
+{
+    basic_mapped_view result{ view };
+    result.extent_ = detail::mapped_extent( view.data(), view.size() ) + trailing_placeholder_size;
+    return result;
+}
+
+template <bool read_only>
+void basic_mapped_view<read_only>::free_behind( std::size_t const old_size ) noexcept
+{
+    auto * const address    { const_cast<std::byte *>( this->data() ) };
+    auto   const mapped_size{ detail::mapped_extent( address, this->size() ) };
+    if ( mapped_size < old_size )
+    {
+        vm::unmap( { address + mapped_size, std::size_t{ 0 } }, extent_ - mapped_size );
+        extent_ = mapped_size;
+    }
+}
+
+template <bool read_only>
+bool basic_mapped_view<read_only>::expand_privately( std::size_t const target_size ) noexcept
+{
+    auto * const address    { const_cast<std::byte *>( this->data() ) };
+    auto   const mapped_size{ detail::mapped_extent( address, this->size() ) };
+    if ( mapped_size < target_size )
+    {
+        auto const additional{ align_up( target_size, reserve_granularity ) - mapped_size };
+        if ( ( extent_ < mapped_size + additional ) || !detail::try_placeholder_expand( address, mapped_size, additional ) )
+            return false;
+    }
+    static_cast<span &>( *this ) = { address, target_size };
+    return true;
+}
+#endif // _WIN32
 
 template class basic_mapped_view<false>;
 template class basic_mapped_view<true >;
@@ -526,14 +547,7 @@ void reserving_basic_mapped_view<read_only>::do_unmap() noexcept
     if ( !reservation_size_ )
         return;
 #ifdef _WIN32
-    if ( kernel_mapped_size_ == 0 )
-    {
-        detail::free_placeholder( base() );
-    }
-    else
-    {
-        vm::unmap( { base(), kernel_mapped_size_ }, reservation_size_ - kernel_mapped_size_ );
-    }
+    vm::unmap( { base(), kernel_mapped_size_ }, reservation_size_ );
 #else // POSIX
     if ( kernel_mapped_size_ )
         detail::report_unmapped( { base(), kernel_mapped_size_ } );
@@ -543,82 +557,6 @@ void reserving_basic_mapped_view<read_only>::do_unmap() noexcept
 
 template class reserving_basic_mapped_view<false>;
 template class reserving_basic_mapped_view<true >;
-
-#ifdef _WIN32
-template <bool read_only>
-void extendable_basic_mapped_view<read_only>::do_unmap() noexcept
-{
-    vm::unmap( reinterpret_cast<mapped_span const &>( static_cast<span const &>( *this ) ), trailing_placeholder_size_ );
-    trailing_placeholder_size_ = 0;
-}
-
-template <bool read_only> BOOST_NOINLINE
-fallible_result<void>
-extendable_basic_mapped_view<read_only>::expand( std::size_t const target_size, mapping & original_mapping ) noexcept
-{
-    auto const current_address    { const_cast<std::byte *>( this->data() ) };
-    auto const current_size       {                          this->size()   };
-    auto const kernel_current_size{ align_up( current_size, reserve_granularity ) };
-
-    detail::growth_report const report{ *this, target_size };
-
-    if ( kernel_current_size >= target_size ) [[ likely ]]
-    {
-        static_cast<span &>( *this ) = { current_address, target_size };
-        return err::success;
-    }
-
-    auto const additional_tail_size{ target_size - kernel_current_size };
-
-    // Step 1a: placeholder-based section expansion.
-    if ( current_address )
-    {
-        auto const aligned_additional{ align_up( additional_tail_size, reserve_granularity ) };
-        std::size_t remaining_placeholder_size{ trailing_placeholder_size_ };
-        if
-        (
-            trailing_placeholder_size_ &&
-            detail::try_placeholder_section_expand
-            (
-                original_mapping.get(),
-                current_address,
-                kernel_current_size,
-                aligned_additional,
-                trailing_placeholder_size_,
-                original_mapping.view_mapping_flags.page_protection,
-                &remaining_placeholder_size
-            )
-        )
-        {
-            trailing_placeholder_size_ = remaining_placeholder_size;
-            static_cast<span &>( *this ) = { current_address, target_size };
-            return err::success;
-        }
-    }
-
-    return expand_windows_adjacent_or_remap( *this, target_size, original_mapping, &trailing_placeholder_size_ );
-}
-
-template <bool read_only>
-bool extendable_basic_mapped_view<read_only>::expand_privately( std::size_t const target_size ) noexcept
-{
-    auto * const address            { const_cast<std::byte *>( this->data() ) };
-    auto   const kernel_current_size{ align_up( this->size(), reserve_granularity ) };
-    if ( kernel_current_size < target_size )
-    {
-        auto const additional{ align_up( target_size, reserve_granularity ) - kernel_current_size };
-        if ( ( trailing_placeholder_size_ < additional ) || !detail::try_placeholder_expand( address, kernel_current_size, additional ) )
-            return false;
-        trailing_placeholder_size_ -= additional;
-    }
-    static_cast<span &>( *this ) = { address, target_size };
-    return true;
-}
-
-template class extendable_basic_mapped_view<false>;
-template class extendable_basic_mapped_view<true >;
-
-#endif // _WIN32
 
 //------------------------------------------------------------------------------
 } // namespace psi::vm

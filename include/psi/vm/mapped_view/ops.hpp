@@ -57,8 +57,8 @@ enum struct view_event : std::uint8_t
     // The view loses `range`, all of it or its end. Comes between the two above
     // when the view moves to a new mapping. A resizable_mapping that shrinks on
     // Windows moves, because a view cannot be cut short there. The end of a
-    // mapped_view that shrinks there stays mapped, but its contents are
-    // discarded, for which its pages have to be writable.
+    // mapped_view that shrinks there can stay mapped, with the protection it
+    // has, until the view is unmapped or moves.
     unmapped
 };
 inline void (*view_observer)( view_event, read_only_mapped_span range ) noexcept = nullptr;

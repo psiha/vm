@@ -120,11 +120,9 @@ windows_mmap
     {
         ::SetLastError( ::RtlNtStatusToDosError( success ) );
         BOOST_ASSUME( view_startv == desired_position );
-        // A placement at a fixed address fails with CONFLICTING_ADDRESSES when
-        // that address is taken. A map with no preferred address can fail for
-        // other reasons (a section larger than the process can hold among
-        // them) and those are ordinary errors, not broken assumptions.
-        BOOST_ASSUME( !desired_position || ( success == nt::STATUS_CONFLICTING_ADDRESSES ) );
+        // All failures are ordinary errors, also at a fixed address: it can be
+        // taken, the mapped object can end before the view would (which only a
+        // view that can be written may do), or memory can run out.
         return {};
     }
 #endif
@@ -143,71 +141,27 @@ map
     return windows_mmap( source_mapping, nullptr, desired_size, offset, flags, file_backed ? mapping_object_type::file : mapping_object_type::memory );
 }
 
-// defined in allocation.win32.cpp
-std::size_t mem_region_size( void * const address ) noexcept;
-
-namespace
-{
-    BOOST_ATTRIBUTES( BOOST_MINSIZE, BOOST_EXCEPTIONLESS, BOOST_RESTRICTED_FUNCTION_L1 ) BOOST_NOINLINE
-    void unmap_concatenated( void * address, std::size_t size, std::size_t const trailing_placeholder_size ) noexcept
-    {
-        // emulate support for adjacent/concatenated regions (as supported by mmap)
-        // (duplicated logic from free() in allocation.win32.cpp)
-        // A region is one view - or, past the view of a copy-on-write
-        // (private) view grown with memory of its own, one private allocation.
-        void * tail{ nullptr };
-        for ( ;; )
-        {
-            // (MemoryRegionInformation reports a whole allocation, however
-            // many runs of differently protected pages it holds)
-            WIN32_MEMORY_REGION_INFORMATION info;
-            BOOST_VERIFY( nt::NtQueryVirtualMemory( nt::current_process, address, nt::MemoryRegionInformation, &info, sizeof( info ), nullptr ) == nt::STATUS_SUCCESS );
-            BOOST_ASSUME( info.AllocationBase == address );
-            auto const region_size{ static_cast<std::size_t>( info.RegionSize ) };
-            BOOST_ASSUME( region_size <= align_up( size, reserve_granularity ) );
-            tail = static_cast<std::byte *>( address ) + region_size;
-            if ( detail::query_vm( address ).Type == MEM_PRIVATE )
-                BOOST_VERIFY( detail::free_vm( address, 0 ) );
-            else
-                BOOST_VERIFY( ::UnmapViewOfFile( address ) );
-            if ( region_size >= size )
-                break;
-            add( address, region_size );
-            sub( size   , region_size );
-        }
-
-        // Trailing placeholder cleanup for overreserve_section_map.
-        // Placeholder ownership is tracked explicitly by mapped_view, so no
-        // heuristic VM inspection is needed (or allowed) here.
-        if ( trailing_placeholder_size )
-        {
-#       ifndef NDEBUG
-            auto const trailing_region_size{ detail::query_placeholder( tail ) };
-            BOOST_ASSERT( trailing_region_size >= trailing_placeholder_size );
-#       endif
-            detail::free_placeholder( tail );
-        }
-    }
-} // anonymous namespace
-
-BOOST_ATTRIBUTES( BOOST_EXCEPTIONLESS, BOOST_RESTRICTED_FUNCTION_L1 )
-void unmap( mapped_span const view, std::size_t const trailing_placeholder_size ) noexcept
+// Frees everything from the beginning of the view on up to extent: views, private
+// memory that a private view grew with, and address space reserved for growth.
+// The view itself is only what is reported as unmapped: nothing, if it is empty.
+// (duplicated logic from free() in allocation.win32.cpp)
+BOOST_ATTRIBUTES( BOOST_MINSIZE, BOOST_EXCEPTIONLESS, BOOST_RESTRICTED_FUNCTION_L1 ) BOOST_NOINLINE
+void unmap( mapped_span const view, std::size_t extent ) noexcept
 {
     if ( !view.empty() )
-    {
         detail::report_unmapped( view );
-        unmap_concatenated( view.data(), view.size(), trailing_placeholder_size );
+    for ( auto * address{ view.data() }; extent; )
+    {
+        auto const region{ detail::mem_info( address ) };
+        BOOST_ASSUME( region.AllocationBase == address );
+        if ( detail::query_vm( address ).Type == MEM_PRIVATE )
+            BOOST_VERIFY( detail::free_vm( address, 0 ) );
+        else
+            BOOST_VERIFY( ::UnmapViewOfFile( address ) );
+        auto const freed{ std::min<std::size_t>( extent, region.RegionSize ) }; // (extent can end inside of the last granule)
+        address += freed;
+        extent  -= freed;
     }
-}
-
-void unmap_partial( mapped_span const range ) noexcept
-{
-    detail::report_unmapped( range );
-    // Windows does not offer this functionality (altering VMAs), the best
-    // we can do is:
-    discard( range );
-    // TODO add a mem_info query to see if there maybe is a (sub)range we can
-    // actually fully unmap here (connected to the todo in umap and expand)
 }
 
 void discard( mapped_span const range ) noexcept

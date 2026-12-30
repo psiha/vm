@@ -12,6 +12,7 @@
 ////////////////////////////////////////////////////////////////////////////////
 //------------------------------------------------------------------------------
 #include "allocation.impl.hpp"
+#include "expand_win32.hpp"
 #include <psi/vm/align.hpp>
 #include <psi/vm/allocation.hpp>
 #include <psi/vm/detail/nt.hpp>
@@ -94,15 +95,12 @@ void dealloc( void * & address, std::size_t & size, deallocation_type const type
 #endif
 }
 
-WIN32_MEMORY_REGION_INFORMATION mem_info( void * const address ) noexcept
+std::size_t mem_region_size( void * const address ) noexcept
 {
-    WIN32_MEMORY_REGION_INFORMATION info;
-    auto const nt_result{ nt::NtQueryVirtualMemory( nt::current_process, address, nt::MemoryRegionInformation, &info, sizeof( info ), nullptr ) };
-    BOOST_VERIFY( nt_result == nt::STATUS_SUCCESS );
+    auto const info{ detail::mem_info( address ) };
     BOOST_ASSUME( info.AllocationBase == address );
-    return info;
+    return info.RegionSize;
 }
-std::size_t mem_region_size( void * const address ) noexcept { return mem_info( address ).RegionSize; }
 
 namespace
 {
@@ -111,8 +109,7 @@ namespace
     //! allocation, unlike a range grown by appending one.
     MEMORY_BASIC_INFORMATION page_run( void * const address ) noexcept
     {
-        MEMORY_BASIC_INFORMATION info;
-        BOOST_VERIFY( nt::NtQueryVirtualMemory( nt::current_process, address, nt::MemoryBasicInformation, &info, sizeof( info ), nullptr ) == nt::STATUS_SUCCESS );
+        auto const info{ detail::query_vm( address ) };
         BOOST_ASSUME( info.BaseAddress == address );
         return info;
     }
