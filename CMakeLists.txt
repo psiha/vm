@@ -178,7 +178,7 @@ if ( NOT PROJECT_IS_TOP_LEVEL )
     set( PSI_VM_MIMALLOC_DEFAULT OFF )
 endif()
 
-option( PSI_VM_MIMALLOC  "Pull and build mimalloc (Microsoft) allocator"  ${PSI_VM_MIMALLOC_DEFAULT} )
+option( PSI_VM_MIMALLOC  "Pull and build mimalloc, for the tests of its allocators" ${PSI_VM_MIMALLOC_DEFAULT} )
 option( PSI_VM_JEMALLOC  "Enable jemalloc allocator wrapper"              OFF )
 option( PSI_VM_TCMALLOC  "Enable tcmalloc (Google) allocator wrapper"     OFF )
 
@@ -221,11 +221,6 @@ if ( PSI_VM_MIMALLOC AND NOT TARGET mimalloc-static )
     set( MI_BUILD_OBJECT OFF CACHE BOOL "" FORCE )
     FetchContent_Declare( mimalloc GIT_REPOSITORY https://github.com/microsoft/mimalloc.git GIT_TAG v3.5.4 GIT_SHALLOW TRUE )
     FetchContent_MakeAvailable( mimalloc )
-endif()
-
-if ( PSI_VM_MIMALLOC AND TARGET mimalloc-static )
-    target_link_libraries( psi_vm_containers PUBLIC mimalloc-static )
-    target_compile_definitions( psi_vm_containers PUBLIC PSI_VM_HAS_MIMALLOC=1 )
 endif()
 
 

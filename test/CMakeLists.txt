@@ -73,6 +73,7 @@ set( vm_test_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/handle_release.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/inplace_merge.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/lookup_threshold.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/memory.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/mmap_threshold.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/page_size.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/populate.cpp"
@@ -123,6 +124,10 @@ foreach( allocator IN ITEMS jemalloc tcmalloc )
         target_compile_definitions( vm_unit_tests PRIVATE PSI_VM_HAS_${ALLOCATOR}=1 )
     endif()
 endforeach()
+if ( PSI_VM_MIMALLOC AND TARGET mimalloc-static )
+    target_link_libraries     ( vm_unit_tests PRIVATE mimalloc-static )
+    target_compile_definitions( vm_unit_tests PRIVATE PSI_VM_HAS_MIMALLOC=1 )
+endif()
 if ( PSI_VM_BENCH_ABSL )
     target_link_libraries     ( vm_unit_tests PRIVATE absl::btree )
     target_compile_definitions( vm_unit_tests PRIVATE HAVE_ABSL=1 )
@@ -148,6 +153,62 @@ set_target_properties(
 PSI_target_fix_debug_symbols_for_osx_lto( vm_unit_tests )
 
 add_test( "vm_unit_tests" vm_unit_tests )
+
+# A test that needs a program of its own, because it replaces functions of the
+# whole program. It is built with vm_unit_tests.
+function( vm_add_test_program name source )
+    add_executable( ${name} EXCLUDE_FROM_ALL "${CMAKE_CURRENT_SOURCE_DIR}/${source}" )
+    target_link_libraries( ${name} PRIVATE GTest::gtest_main psi::vm )
+    if ( NOT MSVC OR CLANG_CL )
+        target_precompile_headers( ${name} REUSE_FROM psi_vm )
+    endif()
+    set_target_properties( ${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test" )
+    PSI_target_fix_debug_symbols_for_osx_lto( ${name} )
+    add_dependencies( vm_unit_tests ${name} )
+    add_test( ${name} ${name} )
+endfunction()
+
+vm_add_test_program( vm_memory_replacement memory_replacement.cpp )
+
+# PSI_VM_MIMALLOC set by a project that includes psi.vm: configure a small one
+# with the option on, where the warning has to appear, and off, where it must not.
+foreach( value IN ITEMS ON OFF )
+    add_test( NAME vm_mimalloc_option_${value}
+        COMMAND "${CMAKE_COMMAND}"
+            -S "${CMAKE_CURRENT_SOURCE_DIR}/mimalloc_option"
+            -B "${CMAKE_CURRENT_BINARY_DIR}/mimalloc_option_${value}"
+            -G "${CMAKE_GENERATOR}"
+            "-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}"
+            "-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+            -DPSI_VM_MIMALLOC=${value}
+    )
+endforeach()
+set( vm_mimalloc_warning "PSI_VM_MIMALLOC is an[ \r\n]+option" )
+set_tests_properties( vm_mimalloc_option_ON  PROPERTIES PASS_REGULAR_EXPRESSION "${vm_mimalloc_warning}" )
+set_tests_properties( vm_mimalloc_option_OFF PROPERTIES PASS_REGULAR_EXPRESSION "Generating done" FAIL_REGULAR_EXPRESSION "${vm_mimalloc_warning}" )
+
+# A program that defines only some of the functions of allocators/memory.hpp must
+# not link. The test builds it and requires that the build fails with the
+# linker's message about them.
+# Apple's linker links such a program when it strips dead code, which only a
+# Debug build does not ask it to.
+if ( NOT APPLE OR CMAKE_BUILD_TYPE STREQUAL "Debug" )
+    add_executable( vm_memory_replaced_in_part EXCLUDE_FROM_ALL "${CMAKE_CURRENT_SOURCE_DIR}/memory_replaced_in_part.cpp" )
+    target_link_libraries( vm_memory_replaced_in_part PRIVATE psi::vm )
+    if ( NOT MSVC OR CLANG_CL )
+        target_precompile_headers( vm_memory_replaced_in_part REUSE_FROM psi_vm )
+    endif()
+    add_test( NAME vm_memory_replaced_in_part COMMAND "${CMAKE_COMMAND}"
+        "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
+        -DCONFIG=$<CONFIG>
+        -DTARGET=vm_memory_replaced_in_part
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/expect_link_failure.cmake"
+    )
+endif()
+
+if ( NOT WIN32 ) # the CRT of Windows has a realloc for aligned blocks
+    vm_add_test_program( vm_aligned_memory_runs_out aligned_memory_runs_out.cpp )
+endif()
 
 # The lifetime annotations of attributed_span, sorted_range and sorted_view: a
 # compile, not a test to run - clang's -verify fails it when a line that

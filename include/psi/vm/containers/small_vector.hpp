@@ -28,8 +28,8 @@ namespace psi::vm
 // sbo_layout, sbo_options, sbo_hybrid, resolve_layout
 // are defined in storage/sbo_hybrid.hpp.
 
-template <typename T, std::uint32_t N, typename sz_t = std::uint32_t, sbo_options options = {}>
-using small_vector = vector<sbo_hybrid<T, N, sz_t, options>, options.growth>;
+template <typename T, std::uint32_t N, typename sz_t = std::uint32_t, sbo_options options = {}, typename Allocator = void>
+using small_vector = vector<sbo_hybrid<T, N, sz_t, options, Allocator>, options.growth>;
 
 
 namespace detail

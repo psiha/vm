@@ -18,11 +18,11 @@
 # consumers):
 #   psi_vm_containers - the include directories of psi.build, config_ex and
 #       std_fix, and of Boost's Assert, Config, Integer, Sort, StaticAssert
-#       and TypeTraits. The dlmalloc, jemalloc and tcmalloc allocator adapters
-#       additionally need their allocator's library.
+#       and TypeTraits. The mimalloc, dlmalloc, jemalloc and tcmalloc allocator
+#       adapters additionally need their allocator's library.
 #   psi_vm - err, and the remaining Boost libraries that the mapping code uses.
-# A project that links only psi::vm may attach all of them to psi_vm: the one
-# source file of psi_vm_containers needs no dependency to compile.
+# A project that links only psi::vm may attach all of them to psi_vm: the
+# source files of psi_vm_containers need no dependency to compile.
 
 if ( NOT PSI_VM_CONTAINERS_ONLY )
     # https://gitlab.kitware.com/cmake/cmake/-/issues/25725
@@ -43,23 +43,31 @@ endif()
 ## psi::vm_containers
 ###################
 
-set( vm_containers_sources "${CMAKE_CURRENT_LIST_DIR}/src/containers/errors.cpp" )
+# memory.cpp has to be in a static library: a program that defines its functions
+# itself replaces the whole file (allocators/memory.hpp).
+set( vm_containers_sources
+    "${CMAKE_CURRENT_LIST_DIR}/src/allocators/memory.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/containers/errors.cpp"
+)
 
 add_library( psi_vm_containers STATIC ${vm_containers_sources} )
 add_library( psi::vm_containers ALIAS psi_vm_containers )
 target_include_directories( psi_vm_containers PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include" )
 
-# Optional allocator support: if the host project sets PSI_VM_MIMALLOC and
-# provides the mimalloc-static target, link it and define the feature macro.
-# The macro selects the default allocator of heap_vector, so it belongs to the
-# containers target: every user of the containers then sees the same one.
-if ( PSI_VM_MIMALLOC AND TARGET mimalloc-static )
-    target_link_libraries( psi_vm_containers PUBLIC mimalloc-static )
-    target_compile_definitions( psi_vm_containers PUBLIC PSI_VM_HAS_MIMALLOC=1 )
+# PSI_VM_MIMALLOC is read by psi.vm's own build, for its tests. A project that
+# includes psi.vm and sets it gets no mimalloc from it.
+if ( PSI_VM_MIMALLOC AND NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_LIST_DIR )
+    message( WARNING
+        "PSI_VM_MIMALLOC is an option for psi.vm's own tests. It does not link "
+        "mimalloc to psi.vm's containers, does not make them allocate from it and "
+        "does not define PSI_VM_HAS_MIMALLOC. For containers that allocate from "
+        "mimalloc, link it to your program and define the functions of "
+        "psi/vm/allocators/memory.hpp there (README.md, 'Replacing the allocator')."
+    )
 endif()
 
-# The same for dlmalloc: dlmalloc_allocator calls the dlmalloc that the compiled
-# Boost.Container library contains.
+# Optional allocator support: dlmalloc_allocator calls the dlmalloc that the
+# compiled Boost.Container library contains.
 if ( PSI_VM_DLMALLOC AND TARGET Boost::container )
     target_link_libraries( psi_vm_containers PUBLIC Boost::container )
     target_compile_definitions( psi_vm_containers PUBLIC PSI_VM_HAS_DLMALLOC=1 )

@@ -33,6 +33,8 @@
 //------------------------------------------------------------------------------
 #pragma once
 
+#include <psi/vm/allocators/guaranteed_alignment.hpp>
+
 #include <psi/build/attributes.hpp>
 
 #include <boost/assert.hpp>
@@ -70,8 +72,6 @@ namespace allocation_flags
 
 namespace detail
 {
-    // https://www.gnu.org/software/libc/manual/html_node/Aligned-Memory-Blocks.html
-    inline std::uint8_t constexpr guaranteed_alignment { 16 }; // all known x64 and arm64 platforms
     // mimalloc, jemalloc and tcmalloc give guaranteed_alignment only to blocks
     // of at least that many bytes. Their smaller blocks have this alignment, and
     // so do malloc's when one of them replaces it.

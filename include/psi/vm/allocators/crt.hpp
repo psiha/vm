@@ -14,148 +14,19 @@
 //------------------------------------------------------------------------------
 #pragma once
 
-#include <psi/vm/align.hpp>
 #include <psi/vm/allocators/allocator_base.hpp>
+#include <psi/vm/allocators/crt_memory.hpp>
 
 #include <boost/assert.hpp>
 
 #include <algorithm> // min
 #include <cstdint>
-#include <cstdlib>
-#include <cstring> // memcpy
+#include <limits>
 #include <memory>  // assume_aligned
-#include <tuple>   // std::ignore
-
-#ifdef __linux__
-#include <malloc.h>
-#elif defined( __APPLE__ )
-#include <malloc/malloc.h>
-#endif
 //------------------------------------------------------------------------------
 namespace psi::vm
 {
 //------------------------------------------------------------------------------
-
-namespace detail
-{
-    [[ gnu::pure ]] inline std::size_t crt_alloc_size( void const * const address ) noexcept
-    {
-        // https://lemire.me/blog/2017/09/15/how-fast-are-malloc_size-and-malloc_usable_size-in-c
-#   if defined( _MSC_VER )
-        // https://masm32.com/board/index.php?topic=7018.0 HeapAlloc vs HeapReAlloc
-        return _msize( const_cast<void *>( address ) ); // uber slow & almost useless as it returns the requested alloc size, not the capacity of the allocated block (it just calls HeapSize)
-#   elif defined( __linux__ )
-        return ::malloc_usable_size( const_cast<void *>( address ) ); // fast
-#   elif defined( __APPLE__ )
-        return ::malloc_size( address ); // not so fast
-#   else
-        static_assert( false, "no malloc size implementation" );
-#   endif
-    }
-    template <std::uint8_t alignment>
-    std::size_t crt_aligned_alloc_size( void const * const address ) noexcept
-    {
-#   if defined( _MSC_VER )
-        if constexpr ( alignment > guaranteed_alignment )
-            return _aligned_msize( const_cast<void *>( address ), alignment, 0 );
-#   endif
-        return crt_alloc_size( address );
-    }
-
-    // On functions that can throw, noalias (BOOST_RESTRICTED_FUNCTION_L1) reaches cl only: clang derives nounwind from it.
-    // With the body of such a function in another file, cl 19.52 /O2 dropped a store that its caller made before the call,
-    // and the handler of the exception that the call threw saw the old value. Microsoft's documentation of noalias says
-    // nothing about exceptions, so the bodies stay in this header.
-    // From GCC docs: realloc-like functions have this property (malloc/restrict) as long as the old pointer is never referred to (including comparing it to the new pointer) after the function returns a non-NULL value.
-    PSI_COLD [[ gnu::malloc ]]
-#ifdef _MSC_VER
-    __declspec( restrict ) BOOST_ATTRIBUTES( BOOST_RESTRICTED_FUNCTION_L1 )
-#endif
-    inline void * crt_realloc( void * const existing_allocation_address, std::size_t const new_size )
-    {
-        auto const new_allocation{ std::realloc( existing_allocation_address, new_size ) };
-        if ( ( new_allocation == nullptr ) && ( new_size != 0 ) ) [[ unlikely ]]
-            throw_bad_alloc();
-        return new_allocation;
-    }
-
-    PSI_COLD [[ using gnu: assume_aligned( guaranteed_alignment ), malloc ]]
-#ifdef _MSC_VER
-    __declspec( restrict ) BOOST_ATTRIBUTES( BOOST_RESTRICTED_FUNCTION_L1 )
-#endif
-    inline void * crt_aligned_realloc( void * const existing_allocation_address, std::size_t const existing_allocation_size, std::size_t const new_size, std::uint8_t const alignment )
-    {
-        BOOST_ASSUME( alignment > guaranteed_alignment );
-#   if defined( _MSC_VER )
-        std::ignore = existing_allocation_size;
-        auto const new_allocation{ ::_aligned_realloc( existing_allocation_address, new_size, alignment ) };
-#   else
-        void * new_allocation{ nullptr };
-        if ( existing_allocation_address ) [[ likely ]]
-        {
-            auto const try_realloc{ std::realloc( existing_allocation_address, new_size ) };
-            if ( is_aligned( try_realloc, alignment ) ) [[ likely ]]
-            {
-                new_allocation = try_realloc;
-            }
-            else
-            {
-                BOOST_ASSUME( try_realloc ); // nullptr handled implicitly above
-                if ( posix_memalign( &new_allocation, alignment, new_size ) == 0 ) [[ likely ]]
-                    // (only what both blocks hold: a shrink's realloc kept new_size bytes)
-                    std::memcpy( new_allocation, try_realloc, std::min( existing_allocation_size, new_size ) );
-                std::free( try_realloc );
-            }
-        }
-        else
-        {
-            BOOST_ASSUME( !existing_allocation_size );
-            // "On Linux (and other systems), posix_memalign() does not modify
-            // memptr on failure. A requirement standardizing this behavior was
-            // added in POSIX .1 - 2008 TC2."
-            BOOST_VERIFY( posix_memalign( &new_allocation, alignment, new_size ) == 0 );
-        }
-#   endif
-        if ( ( new_allocation == nullptr ) && ( new_size != 0 ) ) [[ unlikely ]]
-            throw_bad_alloc();
-        return new_allocation;
-    } // crt_aligned_realloc()
-
-    template <std::uint8_t alignment>
-    [[ using gnu: assume_aligned( alignment ), malloc ]]
-#ifdef _MSC_VER
-    __declspec( restrict ) BOOST_ATTRIBUTES( BOOST_RESTRICTED_FUNCTION_L1 )
-#endif
-    void * crt_realloc( void * const existing_allocation_address, std::size_t const existing_allocation_size, std::size_t const new_size )
-    {
-        if constexpr ( alignment > guaranteed_alignment )
-            return crt_aligned_realloc( existing_allocation_address, existing_allocation_size, new_size, alignment );
-        else
-            return crt_realloc( existing_allocation_address, aligned_block_size<alignment>( new_size ) );
-    }
-#ifdef _MSC_VER
-    __declspec( noalias )
-#endif
-    inline
-    void crt_aligned_free( void * const allocation ) noexcept
-    {
-#   if __has_builtin( __builtin_constant_p )
-        if ( __builtin_constant_p( allocation ) && !allocation )
-            return;
-#   endif
-#   if defined( _MSC_VER )
-        ::_aligned_free( allocation );
-#   else
-        std::free( allocation );
-#   endif
-    }
-
-    template <typename T, bool> struct capacity           { T value; };
-    template <typename T      > struct capacity<T, false> {
-        constexpr capacity() = default;
-        constexpr capacity( std::nullptr_t ) noexcept {}
-    };
-} // namespace detail
 
 template <typename T, typename sz_t = std::size_t>
 struct crt_allocator
@@ -172,6 +43,10 @@ struct crt_allocator
 
     template <class U> struct rebind { using other = crt_allocator<U, sz_t>; };
 
+    // On functions that can throw, noalias (BOOST_RESTRICTED_FUNCTION_L1) reaches cl only: clang derives nounwind from it.
+    // With the body of such a function in another file, cl 19.52 /O2 dropped a store that its caller made before the call,
+    // and the handler of the exception that the call threw saw the old value. Microsoft's documentation of noalias says
+    // nothing about exceptions, so the bodies stay in this header.
     //!Allocates memory for an array of count elements.
     //!Throws bad_alloc if there is no enough memory
     template <std::uint8_t alignment = detail::safe_alignof_v<T>>
@@ -183,21 +58,7 @@ struct crt_allocator
     static pointer allocate( size_type const count, [[ maybe_unused ]] void const * const hint = nullptr )
     {
         BOOST_ASSUME( count <= base::max_size() );
-        auto const byte_size{ detail::aligned_block_size<alignment>( count * sizeof( T ) ) };
-        void * new_allocation{ nullptr };
-        if constexpr ( alignment > detail::guaranteed_alignment )
-        {
-#       if defined( _MSC_VER )
-            new_allocation = ::_aligned_malloc( byte_size, alignment );
-#       else
-            BOOST_VERIFY( posix_memalign( &new_allocation, alignment, byte_size ) == 0 );
-#       endif
-        }
-        else
-        {
-            new_allocation = std::malloc( byte_size );
-        }
-
+        auto * const new_allocation{ detail::crt_allocate( detail::aligned_block_size<alignment>( count * sizeof( T ) ), alignment ) };
         if ( !new_allocation ) [[ unlikely ]]
             detail::throw_bad_alloc();
         return std::assume_aligned<alignment>( static_cast<pointer>( new_allocation ) );
@@ -212,23 +73,20 @@ struct crt_allocator
         if ( __builtin_constant_p( ptr ) && !ptr )
             return;
 #   endif
-        if constexpr ( alignment > detail::guaranteed_alignment )
-            return detail::crt_aligned_free( ptr );
-        else
-            return std::free( ptr );
+        detail::crt_deallocate( ptr, alignment );
     }
 
     template <std::uint8_t alignment = detail::safe_alignof_v<T>>
     [[ nodiscard ]] static pointer grow_to( pointer const current_address, size_type const current_size, size_type const target_size )
     {
         BOOST_ASSUME( target_size >= current_size );
-        return do_resize<alignment>( current_address, current_size, target_size );
+        return do_resize<alignment>( current_address, target_size );
     }
     template <std::uint8_t alignment = detail::safe_alignof_v<T>>
     [[ nodiscard ]] static pointer shrink_to( pointer const current_address, size_type const current_size, size_type const target_size ) noexcept
     {
         BOOST_ASSUME( target_size <= current_size );
-        return do_resize<alignment>( current_address, current_size, target_size );
+        return do_resize<alignment>( current_address, target_size );
     }
 
     //!Returns the maximum number of objects the previously allocated memory
@@ -236,24 +94,20 @@ struct crt_allocator
     template <std::uint8_t alignment = detail::safe_alignof_v<T>>
     [[ nodiscard, gnu::pure ]] static size_type size( const_pointer const p, size_type /*requested*/ = 0 ) noexcept
     {
-        return static_cast<size_type>( detail::crt_aligned_alloc_size<alignment>( p ) / sizeof( T ) );
+        return static_cast<size_type>( std::min<std::size_t>( detail::crt_usable_size( p, alignment ) / sizeof( T ), std::numeric_limits<size_type>::max() ) );
     }
 
     /// Release unused memory back to the OS.
     static void trim() noexcept
     {
-#   if defined( __linux__ )
-        ::malloc_trim( 0 );
-#   endif
-        // Windows: HeapCompact is per-heap and not useful for CRT.
-        // macOS:   no public CRT trim API.
+        detail::crt_trim();
     }
 
     // --- allocator traits ---
     static constexpr bool try_expand_supports_null  { false }; // _expand(nullptr) is UB
 #if defined( _MSC_VER )
     // _msize is abnormally slow and reports the requested size, not the usable
-    // block capacity (see crt_alloc_size). heap_storage must not call size() on
+    // block capacity (see crt_usable_size). heap_storage must not call size() on
     // the capacity-cache path under MSVC CRT — cache the request instead.
     // Mimalloc / other allocators with a fast usable-size query set this true.
     static constexpr bool size_reports_usable_capacity{ false };
@@ -321,14 +175,17 @@ struct crt_allocator
 private:
     template <std::uint8_t alignment = detail::safe_alignof_v<T>>
     PSI_COLD [[ gnu::assume_aligned( alignment ) ]]
-    [[ nodiscard ]] static pointer do_resize( pointer const existing_allocation_address, size_type const existing_allocation_size, size_type const new_size )
+    [[ nodiscard ]] static pointer do_resize( pointer const block, size_type const new_size )
     {
-        auto const result{ std::assume_aligned<alignment>( static_cast<pointer>(
-            detail::crt_realloc<alignment>( existing_allocation_address, existing_allocation_size * sizeof( T ), new_size * sizeof( T ) )
-        ))};
-        if ( !result && new_size ) [[ unlikely ]]
+        if ( !new_size ) [[ unlikely ]]
+        {
+            detail::crt_deallocate( block, alignment );
+            return nullptr;
+        }
+        auto * const resized{ detail::crt_reallocate( block, detail::aligned_block_size<alignment>( new_size * sizeof( T ) ), alignment ) };
+        if ( !resized ) [[ unlikely ]]
             detail::throw_bad_alloc();
-        return result;
+        return std::assume_aligned<alignment>( static_cast<pointer>( resized ) );
     }
 }; // struct crt_allocator
 

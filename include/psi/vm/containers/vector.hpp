@@ -9,7 +9,7 @@
 ///
 /// Usage:
 ///   vector<vm_storage<T>>                      → vm_vector<T>
-///   vector<heap_storage<T, crt_allocator<T>>>  → heap_vector<T>
+///   vector<heap_storage<T>>                    → heap_vector<T>
 ///   vector<thin_storage<T>>                    → thin_vector<T>
 ///   vector<fixed_storage<T, N>>                → fc_vector<T, N>
 ///   vector<sbo_hybrid<T, N>>                   → small_vector<T, N>

@@ -28,7 +28,7 @@ namespace psi::vm
 //------------------------------------------------------------------------------
 
 // heap_vector<T, sz_t, options, growth> = vector<heap_storage<T, sz_t, void, options>, growth>
-// The 'void' Allocator default auto-computes to crt_allocator with correct alignment.
+// (void: default_allocator, with the correct alignment)
 // Growth policy lives at the vector<> level, not inside storage.
 template <typename T, typename sz_t = std::size_t, heap_options options = {}, geometric_growth growth = {}, bool support_incomplete_types = false>
 using heap_vector = vector<

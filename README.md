@@ -50,10 +50,10 @@ The container system is built on a single **`vector<Storage, Growth>`** class te
 
 | Storage | Description |
 |---------|-------------|
-| `heap_storage<T>` | Heap-allocated array with pluggable allocator (default: `mimalloc` on Windows/macOS, `crt` on Linux). Supports `heap_options` for capacity caching, geometric growth, and alignment |
+| `heap_storage<T>` | Heap-allocated array with pluggable allocator (default: `default_allocator`). Supports `heap_options` for capacity caching, geometric growth, and alignment |
 | `thin_storage<T, sz_t, Header>` | One pointer wide: the size, and optionally a header of yours, are in front of the elements in the same heap block; the capacity is the allocator's usable size. Null while there is no block |
 | `fixed_storage<T, N>` | Inline (stack) array with compile-time capacity bound. Configurable overflow handler |
-| `sbo_hybrid<T, N>` | Small Buffer Optimization: inline stack buffer with automatic heap spill on overflow. Three compile-time union-based layout modes (*embedded*, *compact*, *compact_lsb*). All layouts are trivially relocatable when T is |
+| `sbo_hybrid<T, N>` | Small Buffer Optimization: inline stack buffer with automatic heap spill on overflow, into a block of a pluggable allocator. Three compile-time union-based layout modes (*embedded*, *compact*, *compact_lsb*). All layouts are trivially relocatable when T is |
 | `vm_storage<T>` | Persistent storage via memory-mapped files or shared memory, with configurable headers, COW cloning, and kernel-level in-place expansion |
 | `mmap_threshold_storage<T, sz_t, threshold>` | A `heap_storage` while the elements take fewer than `threshold` bytes (128 KiB by default), an anonymous `vm_storage` once it grows to it (one copy), which it keeps until freed: shrinking releases pages of the mapping, it never moves back to the heap. For a container that should grow without copying and release its memory immediately once large, under an allocator that does neither for such blocks (mimalloc's realloc always copies; it purges freed blocks of up to 32 MiB only after a delay). Data, size and capacity are cached in the storage itself, so the hot path does not depend on which storage is active. Requires trivially moveable `T`; is trivially moveable itself |
 
@@ -61,7 +61,7 @@ The container system is built on a single **`vector<Storage, Growth>`** class te
 
 | Alias | Definition | Description |
 |-------|-----------|-------------|
-| `heap_vector<T>` | `= vector<heap_storage<T>>` | Heap-allocated vector. Unlike `std::vector`, supports in-place expansion via allocator `expand` / `_expand` / `mi_expand` — avoids the double-allocation + element-wise move inherent to `std::vector`'s limited allocator interface. Works with all element types |
+| `heap_vector<T>` | `= vector<heap_storage<T>>` | Heap-allocated vector. Unlike `std::vector`, supports in-place expansion with an allocator that offers it, and `realloc` for trivially moveable elements — avoids the double-allocation + element-wise move inherent to `std::vector`'s limited allocator interface (on macOS a large block is copied into a new one instead, see [Large blocks on macOS](#large-blocks-on-macos)). Works with all element types |
 | `thin_vector<T, sz_t, Header>` | `= vector<thin_storage<T, sz_t, Header>>` | A vector that takes one pointer in its owner, for vectors of which there are many, most of them empty or short. `containers/fwd.hpp` names it, and `box<T>` (a heap-held value), for elements that are only declared |
 | `fc_vector<T, N>` | `= vector<fixed_storage<T, N>>` | Fixed-capacity inline vector (`inplace_vector`-like) |
 | `vm_vector<T>` | `= vector<vm_storage<T>>` | VM-backed persistent vector with exact-fit growth (`{1,1}`). Supports file-backed and anonymous mappings, COW cloning, and kernel-level in-place expansion via `mremap` / placeholders / `mach_vm_remap` |
@@ -75,8 +75,9 @@ All heap-based storage uses allocators derived from the `allocator_base<Derived,
 
 | Allocator | Backend | In-place expand | Notes |
 |-----------|---------|:-:|-------|
-| `crt_allocator` | `malloc`/`realloc` | MSVC `_expand` | Default on Linux (glibc). MSVC `_expand` enables in-place growth & shrink |
-| `mimalloc_allocator` | [mimalloc](https://github.com/microsoft/mimalloc) | `mi_expand` | Default on Windows & macOS. Best overall throughput |
+| `default_allocator` | the five functions of `allocators/memory.hpp` | — | What the containers use unless told otherwise. The C library's `malloc` and its relatives, or what the program [replaces them with](#replacing-the-allocator) |
+| `crt_allocator` | `malloc`/`realloc` | MSVC `_expand` | MSVC `_expand` enables in-place growth & shrink |
+| `mimalloc_allocator` | [mimalloc](https://github.com/microsoft/mimalloc) | `mi_expand` | Needs mimalloc's library and include directory from the project |
 | `mi_scoped_heap_allocator` | mimalloc scoped heap | `mi_expand` | Routes through a thread-local `mi_heap_scope` RAII guard for pooled allocation. All allocations freed atomically on scope exit, or transferred to default heap via `release()` |
 | `dlmalloc_allocator` | dlmalloc from the Boost.Container library | `boost_cont_grow` | Optional (CMake: `PSI_VM_DLMALLOC`). Good in-place growth, guaranteed in-place shrink |
 | `jemalloc_allocator` | [jemalloc](https://github.com/jemalloc/jemalloc) | `je_xallocx` | Optional |
@@ -85,6 +86,54 @@ All heap-based storage uses allocators derived from the `allocator_base<Derived,
 Boost.Container's `vector`, `flat_set`, `flat_map`, `deque` and `devector` accept these allocators too. Its `vector`, and so its flat containers, use `allocation_command` with them, because psi.vm's command flags (`allocation_flags`) have the values and the type of Boost.Container's. The `shrink_to_fit` of its `vector` releases memory only with an allocator that can shrink a block in place, because it must not move the block. Boost.Container's node based containers, `basic_string`, `stable_vector` and `small_vector` do not compile with these allocators.
 
 `heap_storage<T, sz_t, Allocator>` takes an allocator either typed for `T` (it then counts elements) or typed for `std::byte` (it then counts bytes, like the default allocator: one allocator type serves every element type, `T` may be incomplete, and a stateful allocator's state is kept per storage). Every call that names a block's current size passes the capacity the storage caches for it, and `size( p, requested )` also gets the capacity the storage just asked for, which an allocator may use to bound its answer. The static `allocate_external` / `deallocate_external` exist only for stateless allocators.
+
+#### Large blocks on macOS
+
+With the C library's functions (`default_allocator` as it is, and `crt_allocator`) a block above 2 MiB is not grown with `realloc()`. macOS's `realloc()` grows such a block in place, and `free()` can keep the block, at its grown size, for a later allocation of more than half that size. A block that grows again starts much smaller and does not take it, so a program that grows and frees a large block again and again collects such blocks. libmalloc's source marks them as memory that the system may reclaim when it is short of it; until then they count against the process.
+
+So a large block that outgrows its room moves into a new block with room up to the next power of two, which is filled by copying. The blocks then have a few fixed sizes, and the kept ones are used again. A shrink to more than half of the block leaves it where it is, so `shrink_to_fit()` can release nothing from such a block: giving the tail back would bring back blocks of odd sizes, which are the ones that pile up.
+
+Measured on Apple silicon (macOS 27), a block grown to 16 MiB in steps of 64 KiB and then freed: the most memory counted against the process.
+
+| | `realloc()` | psi.vm |
+|---|---|---|
+| once | 18 MiB | 32 MiB |
+| 200 times | more than 900 MiB, where the measurement stopped | 32 MiB |
+
+The price is the copying (14 MiB each time the block grows to 16 MiB), the address space of the room (pages that are not written to do not count), and more memory for a block that grows only once: the blocks it has left are kept as well.
+
+#### Replacing the allocator
+
+`default_allocator` calls five functions, declared in `allocators/memory.hpp`: `allocate`, `reallocate`, `deallocate`, `usable_size` and `trim`, in the namespace `psi::vm::memory`. psi.vm's static library defines them with the C library's functions. A program that wants another allocator for all its containers defines the five functions in one of its own source files, and the linker leaves the library's out:
+
+```cpp
+#include <psi/vm/allocators/memory.hpp>
+
+#include <mimalloc.h>
+
+namespace psi::vm::memory
+{
+    void * allocate( std::size_t const size, std::size_t const alignment ) noexcept
+    {
+        return alignment > 16 ? mi_malloc_aligned( size, alignment ) : mi_malloc( size );
+    }
+    void * reallocate( void * const block, std::size_t const size, std::size_t const alignment ) noexcept
+    {
+        auto * const resized{ alignment > 16 ? mi_realloc_aligned( block, size, alignment ) : mi_realloc( block, size ) };
+        return ( !resized && block && size <= mi_usable_size( block ) ) ? block : resized;
+    }
+    void        deallocate ( void *       const block, std::size_t ) noexcept { mi_free( block ); }
+    std::size_t usable_size( void const * const block, std::size_t ) noexcept { return mi_usable_size( block ); }
+    void        trim       () noexcept { mi_collect( true ); }
+}
+```
+
+- An alignment of up to 16 asks for an ordinary block, a larger one for an over-aligned block. Every block has to be aligned to the alignment asked for.
+- With an alignment above 8 and up to 16 the size is at least 16, so the ordinary functions of mimalloc, jemalloc and tcmalloc, which align smaller blocks only to 8, are enough. `reallocate` is not given the size 0. Code that calls the functions itself keeps both rules.
+- Define all five: a program that defines only some of them and uses another one does not link. Apple's linker is an exception when it strips dead code (`-dead_strip`, as in an optimised build): it links such a program, which then mixes its own functions with the library's.
+- Define them in the program, not in a library, where the order on the link line would decide which definition is taken.
+- Under the `Full` overcommit policy the functions must not return null. They end the program instead.
+- The CMake option `PSI_VM_MIMALLOC` does none of this. It builds mimalloc for psi.vm's own tests. A project that includes psi.vm links mimalloc itself, and defines `PSI_VM_HAS_MIMALLOC` itself if its code reads it; CMake warns such a project if it sets the option.
 
 ### Type traits
 
@@ -217,7 +266,7 @@ A build tree contains psi.vm only once, so the choice holds for the whole projec
 Such a configure:
 
 - downloads only `psiha/build`, `psiha/config_ex`, `psiha/std_fix` and six Boost libraries (`assert`, `config`, `integer`, `sort`, `static_assert`, `type_traits`), and uses only their headers;
-- compiles one source file, `src/containers/errors.cpp`;
+- compiles two source files, `src/allocators/memory.cpp` and `src/containers/errors.cpp`;
 - sets no compiler or linker flag, global definition or standard library, so Clang on Linux keeps whichever standard library the project uses. The target itself asks for C++23.
 
 The target also defines the allocation overcommit policy macros, unless the project uses the build options of `psiha/build`, which define them already. Set `PSI_MALLOC_OVERCOMMIT_POLICY` (`Disabled`, `Partial` or `Full`) before adding psi.vm to choose a policy other than the platform's default. A failed allocation throws `std::bad_alloc`, but under `Full` it ends the program with a message.
@@ -225,7 +274,7 @@ The target also defines the allocation overcommit policy macros, unless the proj
 Some headers need a library that this configure does not provide. The project has to supply it:
 
 - `allocators/dlmalloc.hpp` needs the compiled Boost.Container library. A project that defines the `Boost::container` target and sets `PSI_VM_DLMALLOC` before adding psi.vm gets it linked;
-- the mimalloc, jemalloc and tcmalloc allocators need their allocator's library. For mimalloc to become the default allocator of `heap_vector`, define the `mimalloc-static` target and set `PSI_VM_MIMALLOC` before adding psi.vm;
+- the mimalloc, jemalloc and tcmalloc allocators need their allocator's library;
 - `sort_keys_radix.hpp` offers Boost.Sort's radix sort only when Boost.Range and its dependencies are also on the include path, which `psi::vm` provides.
 
 ---
@@ -237,7 +286,9 @@ include/psi/vm/
 ├── allocators/             Allocator backends
 │   ├── allocator_base.hpp  N2045 V2 CRTP base (allocation_command, allocate_at_least, resize)
 │   ├── default_allocator.hpp default_allocator (what the containers use unless told otherwise)
+│   ├── memory.hpp          The functions that default_allocator calls and a program can replace
 │   ├── crt.hpp             CRT malloc/realloc allocator
+│   ├── crt_memory.hpp      The C library's functions for memory with one interface on all platforms
 │   ├── mimalloc.hpp        Microsoft mimalloc allocator
 │   ├── mi_scoped_heap.hpp  Scoped-heap allocator (pooled allocation with bulk free)
 │   ├── dlmalloc.hpp        dlmalloc allocator
@@ -298,7 +349,7 @@ Fetched automatically at configure time via CPM.cmake (a [containers only](#cont
 | [psiha/err](https://github.com/psiha/err) | master | Error handling |
 | [psiha/build](https://github.com/psiha/build) | master | Build infrastructure |
 | [Google Test](https://github.com/google/googletest) | 1.15.2 | Testing (test target only) |
-| [mimalloc](https://github.com/microsoft/mimalloc) | latest | Allocator backend (ON by default, CMake: `PSI_VM_MIMALLOC`) |
+| [mimalloc](https://github.com/microsoft/mimalloc) | 3.5.4 | Tests of the mimalloc allocators, in a build of psi.vm itself (CMake: `PSI_VM_MIMALLOC`, ON there by default). A project that includes psi.vm [links mimalloc itself](#replacing-the-allocator) |
 | [jemalloc](https://github.com/jemalloc/jemalloc) | — | Allocator backend (OFF by default, CMake: `PSI_VM_JEMALLOC`) |
 | [tcmalloc](https://github.com/google/tcmalloc) | — | Allocator backend (OFF by default, CMake: `PSI_VM_TCMALLOC`) |
 

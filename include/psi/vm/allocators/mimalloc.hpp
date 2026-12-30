@@ -9,7 +9,7 @@
 /// Always uses the default mimalloc heap. For scoped-heap routing, use
 /// mi_scoped_heap_allocator (mi_scoped_heap.hpp) instead.
 ///
-/// Requires: PSI_VM_MIMALLOC cmake option enabled (pulls mimalloc via FetchContent).
+/// Requires mimalloc's library and include directory from the project.
 ///
 /// Copyright (c) Domagoj Saric 2026.
 ///
