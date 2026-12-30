@@ -7,6 +7,7 @@
 
 #include <psi/vm/attributed_span.hpp>
 #include <psi/vm/sorted_view.hpp>
+#include <psi/vm/containers/dynamic_bitset.hpp>
 #include <psi/vm/containers/fc_vector.hpp>
 #include <psi/vm/containers/flat_map.hpp>
 #include <psi/vm/containers/flat_set.hpp>
@@ -128,6 +129,13 @@ std::span<int const> span_of_a_local_native_container()
 {
     small_vector<int, 4> const local{ 1, 2, 3 };
     return local.span(); // expected-warning {{address of stack memory associated with}}
+}
+
+std::size_t from_a_temporary_dynamic_bitset()
+{
+    auto const words    = dynamic_bitset( 3, true ).words   (); // expected-warning {{temporary whose address is used as value of local variable}}
+    auto const set_bits = dynamic_bitset( 3, true ).set_bits(); // expected-warning {{temporary whose address is used as value of local variable}}
+    return words.size() + *set_bits.begin();
 }
 
 int from_temporary_filled_sorted_range()

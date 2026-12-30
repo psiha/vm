@@ -13,6 +13,7 @@
 //------------------------------------------------------------------------------
 // A program that links only psi::vm_containers.
 //------------------------------------------------------------------------------
+#include <psi/vm/containers/dynamic_bitset.hpp>
 #include <psi/vm/containers/fc_vector.hpp>
 #include <psi/vm/containers/flat_map.hpp>
 #include <psi/vm/containers/heap_vector.hpp>
@@ -47,8 +48,13 @@ int main()
     if ( !throws_out_of_range( [ & ]{ full.push_back( 3 ); } ) )
         return 3;
 
+    psi::vm::dynamic_bitset bits( 100, true );
+    bits.resize( 1000 );
+    if ( bits.count() != 100 )
+        return 4;
+
     psi::vm::flat_map<int, int> map;
     map.insert( { 1, 2 } );
     map.insert( { 0, 3 } );
-    return ( map.begin()->first == 0 && map.at( 1 ) == 2 ) ? 0 : 4;
+    return ( map.begin()->first == 0 && map.at( 1 ) == 2 ) ? 0 : 5;
 }

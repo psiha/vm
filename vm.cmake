@@ -5,8 +5,9 @@
 #       and no memory mapping code.
 #   psi::vm_containers (psi_vm_containers)
 #       The containers (vector, heap_vector, fc_vector, small_vector,
-#       strided_vector, the flat maps and sets, ...), their allocators and their
-#       out-of-line error functions. It compiles no memory mapping code.
+#       strided_vector, dynamic_bitset, the flat maps and sets, ...), their
+#       allocators and their out-of-line error functions. It compiles no memory
+#       mapping code.
 #   psi::vm (psi_vm)
 #       Everything: the memory mapping code and the containers that are built on
 #       it (vm_vector, mmap_threshold_vector, b_plus_tree). It links
@@ -27,8 +28,9 @@
 #       mimalloc, dlmalloc, jemalloc and tcmalloc allocator adapters
 #       additionally need their allocator's library.
 #   psi_vm - err, and the remaining Boost libraries that the mapping code uses.
-# A project that links only psi::vm may attach all of them to psi_vm: the source
-# files of psi_vm_containers need no dependency to compile.
+# psi_vm gets those of the first two targets through its link. The reverse does not
+# hold: attached to psi_vm alone they do not reach psi_vm_containers, whose source
+# files need them to compile.
 #
 # The property PSI_VM_HEADERS of the first two targets lists their headers.
 # test/separate_targets compiles each header alone, where only the listed headers
@@ -101,6 +103,7 @@ set( vm_containers_headers
     psi/vm/allocators/mimalloc.hpp
     psi/vm/allocators/tcmalloc.hpp
     psi/vm/containers/box.hpp
+    psi/vm/containers/dynamic_bitset.hpp
     psi/vm/containers/fc_vector.hpp
     psi/vm/containers/flat_common.hpp
     psi/vm/containers/flat_map.hpp
@@ -126,6 +129,7 @@ set( vm_containers_headers
 # itself replaces the whole file (allocators/memory.hpp).
 set( vm_containers_sources
     "${CMAKE_CURRENT_LIST_DIR}/src/allocators/memory.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/containers/dynamic_bitset.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/containers/errors.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/populate.cpp"
 )

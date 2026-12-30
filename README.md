@@ -68,6 +68,7 @@ The container system is built on a single **`vector<Storage, Growth>`** class te
 | `mmap_threshold_vector<T, sz_t, threshold>` | `= vector<mmap_threshold_storage<T, sz_t, threshold>>` | Heap block below the threshold, its own mapping above it (see `storage/mmap_threshold.hpp` for when that pays) |
 | `small_vector<T, N>` | `= vector<sbo_hybrid<T, N>>` | Inline (stack) buffer with heap spill. Three layout modes: *embedded* (default, sz_ packed inside union), *compact* (MSB tag), *compact_lsb* (LSB tag, optimal LE addressing). Layout auto-selected or explicitly configured via `sbo_options` |
 | `strided_vector<T, MaxStride>` | — | Vector of runtime-fixed-extent entries: each entry is `stride` consecutive `T`s in a flat contiguous buffer, exposed via a deep-copy proxy reference. `MaxStride` (default 64) bounds the stride at compile time, from which the stride integer type and value_type storage are derived automatically. Supports `std::sort`, `std::reverse`, `std::rotate`, and other permuting algorithms via `iter_swap` / `iter_move` customization points |
+| `dynamic_bitset` | — | Bit set with its size chosen at run time, counted in 32 bits. The object takes 16 bytes on a 64-bit system. Shows its words (`std::size_t`) and visits the set bits as a forward range (`set_bits()`) or with a callback (`for_each_set_bit()`). The unused bits of the last word are always clear |
 
 ### Filling a value once, under readers
 
@@ -283,7 +284,7 @@ There are three library targets:
 | Target | Contents |
 |--------|----------|
 | `psi::vm_sorting` | Sorting and searching (`sort.hpp`, `sort_keys.hpp`, `inplace_merge.hpp`, `sorted_view.hpp`, `containers/lookup.hpp`, ...). Headers only: it compiles nothing and needs no container. |
-| `psi::vm_containers` | The containers that do not map memory (`vector`, `heap_vector`, `fc_vector`, `small_vector`, `strided_vector`, the flat maps and sets, ...), their allocators and their error functions. It links `psi::vm_sorting`. `vm_vector`, `mmap_threshold_vector` and `b_plus_tree` are built on memory mapping and need `psi::vm`. |
+| `psi::vm_containers` | The containers that do not map memory (`vector`, `heap_vector`, `fc_vector`, `small_vector`, `strided_vector`, `dynamic_bitset`, the flat maps and sets, ...), their allocators and their error functions. It links `psi::vm_sorting`. `vm_vector`, `mmap_threshold_vector` and `b_plus_tree` are built on memory mapping and need `psi::vm`. |
 | `psi::vm` | The whole library. It links `psi::vm_containers`. |
 
 ### Containers only
@@ -300,7 +301,7 @@ A build tree contains psi.vm only once, so the choice holds for the whole projec
 Such a configure:
 
 - downloads only `psiha/build`, `psiha/config_ex`, `psiha/std_fix` and six Boost libraries (`assert`, `config`, `integer`, `sort`, `static_assert`, `type_traits`), and uses only their headers;
-- compiles three source files, `src/allocators/memory.cpp`, `src/containers/errors.cpp` and `src/populate.cpp`;
+- compiles only the source files of `psi::vm_containers`, which `vm.cmake` lists;
 - sets no compiler or linker flag, global definition or standard library, so Clang on Linux keeps whichever standard library the project uses. The targets themselves ask for C++23.
 
 The targets also define the allocation overcommit policy macros, unless the project uses the build options of `psiha/build`, which define them already. Set `PSI_MALLOC_OVERCOMMIT_POLICY` (`Disabled`, `Partial` or `Full`) before adding psi.vm to choose a policy other than the platform's default. A failed allocation throws `std::bad_alloc`, but under `Full` it ends the program with a message.
@@ -345,6 +346,7 @@ include/psi/vm/
 │   ├── vm_vector.hpp       vm_vector<T> (memory-mapped storage)
 │   ├── small_vector.hpp    small_vector<T,N> type alias (= vector<sbo_hybrid<T,N>>)
 │   ├── strided_vector.hpp  strided_vector<T, MaxStride> — vector of runtime-strided entries with proxy reference
+│   ├── dynamic_bitset.hpp  dynamic_bitset — run-time sized bit set that shows its words
 │   ├── is_trivially_moveable.hpp       Trivial relocatability trait + stdlib specializations
 │   ├── trivially_destructible_after_move.hpp  Moved-from destructor elision trait + stdlib specializations
 │   ├── growth_policy.hpp   geometric_growth configurable growth factor
