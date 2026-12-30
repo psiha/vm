@@ -4,7 +4,7 @@
 // (win32, posix), so a namespace of theirs named `detail` would be found
 // alongside psi::vm::detail by every later lookup of `detail` in psi::vm.
 
-#include <psi/vm/containers/abi.hpp> // declares psi::vm::detail
+#include <psi/vm/allocators/allocator_base.hpp> // declares psi::vm::detail
 #include <psi/vm/mappable_objects/shared_memory/mem.hpp>
 
 #include <psi/vm/containers/flat_map.hpp>

@@ -1,5 +1,8 @@
-# Two library targets:
+# Three library targets. Each links the one before it:
 #
+#   psi::vm_sorting (psi_vm_sorting)
+#       Sorting, merging and searching. Headers only. They include no container
+#       and no memory mapping code.
 #   psi::vm_containers (psi_vm_containers)
 #       The containers (vector, heap_vector, fc_vector, small_vector,
 #       strided_vector, the flat maps and sets, ...), their allocators and their
@@ -9,20 +12,29 @@
 #       it (vm_vector, mmap_threshold_vector, b_plus_tree). It links
 #       psi::vm_containers, so a program that links psi::vm gets both.
 #
-# A project that wants only the containers sets PSI_VM_CONTAINERS_ONLY before it
-# includes this file. Then only psi::vm_containers is defined, this file changes
-# no global setting, and the target states what its headers require.
+# A project that wants only the containers, or only the sorting, sets
+# PSI_VM_CONTAINERS_ONLY before it includes this file. Then only the first two
+# targets are defined, this file changes no global setting, and the targets state
+# what their headers require.
 #
 # This file fetches nothing. The including project provides the dependencies of
 # each target (psi.vm's CMakeLists.txt does that for its own build and for CPM
 # consumers):
-#   psi_vm_containers - the include directories of psi.build, config_ex and
-#       std_fix, and of Boost's Assert, Config, Integer, Sort, StaticAssert
-#       and TypeTraits. The mimalloc, dlmalloc, jemalloc and tcmalloc allocator
-#       adapters additionally need their allocator's library.
+#   psi_vm_sorting - the include directories of psi.build, config_ex and
+#       std_fix, and of Boost's Assert, Config, Sort, StaticAssert and
+#       TypeTraits.
+#   psi_vm_containers - also the include directory of Boost's Integer. The
+#       mimalloc, dlmalloc, jemalloc and tcmalloc allocator adapters
+#       additionally need their allocator's library.
 #   psi_vm - err, and the remaining Boost libraries that the mapping code uses.
-# A project that links only psi::vm may attach all of them to psi_vm: the
-# source files of psi_vm_containers need no dependency to compile.
+# A project that links only psi::vm may attach all of them to psi_vm: the source
+# files of psi_vm_containers need no dependency to compile.
+#
+# The property PSI_VM_HEADERS of the first two targets lists their headers.
+# test/separate_targets compiles each header alone, where only the listed headers
+# can be found (its CMakeLists.txt says which it leaves out), and fails for a
+# header under include/ that is neither listed here nor listed there as one that
+# needs psi::vm.
 
 if ( NOT PSI_VM_CONTAINERS_ONLY )
     # https://gitlab.kitware.com/cmake/cmake/-/issues/25725
@@ -40,19 +52,94 @@ if ( NOT PSI_VM_CONTAINERS_ONLY )
 endif()
 
 ###################
+## psi::vm_sorting
+###################
+
+set( vm_sorting_headers
+    psi/vm/attributed_span.hpp
+    psi/vm/checked_iterator.hpp
+    psi/vm/erased_ref_predicate.hpp
+    psi/vm/inplace_merge.hpp
+    psi/vm/sort.hpp
+    psi/vm/sort_key_workers.hpp
+    psi/vm/sort_keys.hpp
+    psi/vm/sort_keys_radix.hpp
+    psi/vm/sorted_view.hpp
+    psi/vm/containers/abi.hpp
+    psi/vm/containers/comparator_traits.hpp
+    psi/vm/containers/complete.hpp
+    psi/vm/containers/komparator.hpp
+    psi/vm/containers/lookup.hpp
+    psi/vm/containers/noninitialized_array.hpp
+    psi/vm/detail/scratch_buffer.hpp
+    psi/vm/detail/stable_merge.hpp
+)
+
+add_library( psi_vm_sorting INTERFACE )
+add_library( psi::vm_sorting ALIAS psi_vm_sorting )
+target_include_directories( psi_vm_sorting INTERFACE "${CMAKE_CURRENT_LIST_DIR}/include" )
+set_target_properties( psi_vm_sorting PROPERTIES PSI_VM_HEADERS "${vm_sorting_headers}" )
+
+###################
 ## psi::vm_containers
 ###################
+
+set( vm_containers_headers
+    psi/vm/align.hpp
+    psi/vm/page_size.hpp
+    psi/vm/populate.hpp
+    psi/vm/allocators/allocator_base.hpp
+    psi/vm/allocators/crt.hpp
+    psi/vm/allocators/crt_memory.hpp
+    psi/vm/allocators/default_allocator.hpp
+    psi/vm/allocators/dlmalloc.hpp
+    psi/vm/allocators/guaranteed_alignment.hpp
+    psi/vm/allocators/jemalloc.hpp
+    psi/vm/allocators/memory.hpp
+    psi/vm/allocators/mi_heap.hpp
+    psi/vm/allocators/mi_scoped_heap.hpp
+    psi/vm/allocators/mimalloc.hpp
+    psi/vm/allocators/tcmalloc.hpp
+    psi/vm/containers/box.hpp
+    psi/vm/containers/fc_vector.hpp
+    psi/vm/containers/flat_common.hpp
+    psi/vm/containers/flat_map.hpp
+    psi/vm/containers/flat_set.hpp
+    psi/vm/containers/fwd.hpp
+    psi/vm/containers/growth_policy.hpp
+    psi/vm/containers/heap_vector.hpp
+    psi/vm/containers/is_trivially_moveable.hpp
+    psi/vm/containers/ordered_pointer.hpp
+    psi/vm/containers/small_vector.hpp
+    psi/vm/containers/strided_vector.hpp
+    psi/vm/containers/strided_view.hpp
+    psi/vm/containers/thin_vector.hpp
+    psi/vm/containers/trivially_destructible_after_move.hpp
+    psi/vm/containers/vector.hpp
+    psi/vm/containers/storage/fixed.hpp
+    psi/vm/containers/storage/heap.hpp
+    psi/vm/containers/storage/sbo_hybrid.hpp
+    psi/vm/containers/storage/thin.hpp
+)
 
 # memory.cpp has to be in a static library: a program that defines its functions
 # itself replaces the whole file (allocators/memory.hpp).
 set( vm_containers_sources
     "${CMAKE_CURRENT_LIST_DIR}/src/allocators/memory.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/containers/errors.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/populate.cpp"
 )
 
 add_library( psi_vm_containers STATIC ${vm_containers_sources} )
 add_library( psi::vm_containers ALIAS psi_vm_containers )
 target_include_directories( psi_vm_containers PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include" )
+# A plain link, so that an exported psi_vm_containers keeps it. psi_vm_sorting
+# carries the include directories of the dependencies in psi.vm's own configure
+# and, in a PSI_VM_CONTAINERS_ONLY configure, the language standard and the
+# definitions below. A project that exports psi_vm_containers has to export
+# psi_vm_sorting with it, or CMake stops with an error.
+target_link_libraries( psi_vm_containers PUBLIC psi_vm_sorting )
+set_target_properties( psi_vm_containers PROPERTIES PSI_VM_HEADERS "${vm_containers_headers}" )
 
 # PSI_VM_MIMALLOC is read by psi.vm's own build, for its tests. A project that
 # includes psi.vm and sets it gets no mimalloc from it.
@@ -80,9 +167,10 @@ if ( CMAKE_GENERATOR MATCHES "Visual Studio|Ninja" )
 endif()
 
 if ( PSI_VM_CONTAINERS_ONLY )
-    # No global setting selects the language standard here, so the target asks
-    # for the one its headers need.
-    target_compile_features( psi_vm_containers PUBLIC cxx_std_23 )
+    # No global setting selects the language standard here, so the lowest target
+    # asks for the one the headers need. psi_vm_containers gets it, and the
+    # definitions below, through its link.
+    target_compile_features( psi_vm_sorting INTERFACE cxx_std_23 )
 
     # psi.build's build options define the allocation overcommit policy globally.
     # A project that does not include them, or that includes them with
@@ -104,7 +192,7 @@ if ( PSI_VM_CONTAINERS_ONLY )
         if ( overcommit_policy STREQUAL "Full" )
             set( noexcept_except_bad_alloc noexcept )
         endif()
-        target_compile_definitions( psi_vm_containers PUBLIC
+        target_compile_definitions( psi_vm_sorting INTERFACE
             PSI_OVERCOMMIT_Disabled=0
             PSI_OVERCOMMIT_Partial=1
             PSI_OVERCOMMIT_Full=2

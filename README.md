@@ -278,20 +278,21 @@ CPMAddPackage("gh:psiha/vm@master")
 target_link_libraries(your_target PRIVATE psi::vm)
 ```
 
-There are two library targets:
+There are three library targets:
 
 | Target | Contents |
 |--------|----------|
+| `psi::vm_sorting` | Sorting and searching (`sort.hpp`, `sort_keys.hpp`, `inplace_merge.hpp`, `sorted_view.hpp`, `containers/lookup.hpp`, ...). Headers only: it compiles nothing and needs no container. |
+| `psi::vm_containers` | The containers that do not map memory (`vector`, `heap_vector`, `fc_vector`, `small_vector`, `strided_vector`, the flat maps and sets, ...), their allocators and their error functions. It links `psi::vm_sorting`. `vm_vector`, `mmap_threshold_vector` and `b_plus_tree` are built on memory mapping and need `psi::vm`. |
 | `psi::vm` | The whole library. It links `psi::vm_containers`. |
-| `psi::vm_containers` | The containers that do not map memory (`vector`, `heap_vector`, `fc_vector`, `small_vector`, `strided_vector`, the flat maps and sets, ...), their allocators and their error functions. `vm_vector`, `mmap_threshold_vector` and `b_plus_tree` are built on memory mapping and need `psi::vm`. |
 
 ### Containers only
 
-A project that needs only the containers asks for a containers only configure:
+A project that needs only the containers, or only the sorting, asks for a containers only configure:
 
 ```cmake
 CPMAddPackage(URI "gh:psiha/vm#master" OPTIONS "PSI_VM_CONTAINERS_ONLY ON")
-target_link_libraries(your_target PRIVATE psi::vm_containers)
+target_link_libraries(your_target PRIVATE psi::vm_containers) # or psi::vm_sorting
 ```
 
 A build tree contains psi.vm only once, so the choice holds for the whole project: do not turn the option on if any part of the project needs `psi::vm`.
@@ -299,10 +300,10 @@ A build tree contains psi.vm only once, so the choice holds for the whole projec
 Such a configure:
 
 - downloads only `psiha/build`, `psiha/config_ex`, `psiha/std_fix` and six Boost libraries (`assert`, `config`, `integer`, `sort`, `static_assert`, `type_traits`), and uses only their headers;
-- compiles two source files, `src/allocators/memory.cpp` and `src/containers/errors.cpp`;
-- sets no compiler or linker flag, global definition or standard library, so Clang on Linux keeps whichever standard library the project uses. The target itself asks for C++23.
+- compiles three source files, `src/allocators/memory.cpp`, `src/containers/errors.cpp` and `src/populate.cpp`;
+- sets no compiler or linker flag, global definition or standard library, so Clang on Linux keeps whichever standard library the project uses. The targets themselves ask for C++23.
 
-The target also defines the allocation overcommit policy macros, unless the project uses the build options of `psiha/build`, which define them already. Set `PSI_MALLOC_OVERCOMMIT_POLICY` (`Disabled`, `Partial` or `Full`) before adding psi.vm to choose a policy other than the platform's default. A failed allocation throws `std::bad_alloc`, but under `Full` it ends the program with a message.
+The targets also define the allocation overcommit policy macros, unless the project uses the build options of `psiha/build`, which define them already. Set `PSI_MALLOC_OVERCOMMIT_POLICY` (`Disabled`, `Partial` or `Full`) before adding psi.vm to choose a policy other than the platform's default. A failed allocation throws `std::bad_alloc`, but under `Full` it ends the program with a message.
 
 Some headers need a library that this configure does not provide. The project has to supply it:
 

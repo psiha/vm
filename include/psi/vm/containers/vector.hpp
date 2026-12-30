@@ -29,7 +29,7 @@
 
 #include <psi/vm/align.hpp>
 #include <psi/vm/checked_iterator.hpp>
-#include <psi/vm/allocators/allocator_base.hpp> // detail::length_error
+#include <psi/vm/allocators/allocator_base.hpp> // detail::length_error, detail::throw_out_of_range
 #include <psi/vm/containers/abi.hpp>
 #include <psi/vm/containers/complete.hpp>
 #include <psi/vm/containers/growth_policy.hpp>
@@ -71,8 +71,6 @@ PSI_WARNING_MSVC_DISABLE( 5030 ) // unrecognized attribute
 
 namespace detail
 {
-    // throw_out_of_range declared in abi.hpp, defined in src/containers/errors.cpp
-
     template <bool support_incomplete_types, typename value_type>
     struct vector_value_types
     {

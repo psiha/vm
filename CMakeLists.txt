@@ -1,11 +1,12 @@
 cmake_minimum_required( VERSION 3.27.0 )
 
-# A consumer that wants only the containers (psi::vm_containers) turns this on,
-# for example through CPMAddPackage's OPTIONS. This file then downloads only the
-# containers' dependencies, uses only their headers, and stops before any global
-# setting. The consumer therefore keeps its own compiler and linker flags,
-# standard library and global definitions.
-option( PSI_VM_CONTAINERS_ONLY "Configure only psi::vm_containers (no memory mapping, no global build settings)" OFF )
+# A consumer that wants only the containers (psi::vm_containers) or only the
+# sorting (psi::vm_sorting) turns this on, for example through CPMAddPackage's
+# OPTIONS. This file then downloads only the dependencies of these two targets,
+# uses only their headers, and stops before any global setting. The consumer
+# therefore keeps its own compiler and linker flags, standard library and global
+# definitions.
+option( PSI_VM_CONTAINERS_ONLY "Configure only psi::vm_sorting and psi::vm_containers (no memory mapping, no global build settings)" OFF )
 
 set( psi_vm_languages C CXX )
 if ( PSI_VM_CONTAINERS_ONLY )
@@ -66,18 +67,19 @@ CPMAddPackage( URI "gh:psiha/config_ex#master" ${containers_dependency_mode} )
 CPMAddPackage( URI "gh:psiha/std_fix#master"   ${containers_dependency_mode} )
 CPMAddPackage( URI "gh:psiha/build#master"     ${containers_dependency_mode} ) # PSI_COLD
 
-# Attaches the containers' dependencies to their target. psi::vm gets them through
-# its link to that target. Headers taken without their package's CMake target are
-# system headers, as the ones such targets publish are.
+# Attaches the containers' dependencies to the lowest target that needs them. The
+# targets above it get them through their links. Headers taken without their
+# package's CMake target are system headers, as the ones such targets publish are.
 function( psi_vm_attach_containers_dependencies )
-    target_include_directories( psi_vm_containers PUBLIC
+    target_include_directories( psi_vm_sorting INTERFACE
         "${build_SOURCE_DIR}/include"
         "${config_ex_SOURCE_DIR}/include"
-        "${std_fix_SOURCE_DIR}/include" # vm::vector uses it (in a header)
+        "${std_fix_SOURCE_DIR}/include" # checked_iterator.hpp uses it
     )
-    foreach( library IN ITEMS assert config integer sort static_assert type_traits )
-        target_include_directories( psi_vm_containers SYSTEM PUBLIC "${${library}_SOURCE_DIR}/include" )
+    foreach( library IN ITEMS assert config sort static_assert type_traits )
+        target_include_directories( psi_vm_sorting SYSTEM INTERFACE "${${library}_SOURCE_DIR}/include" )
     endforeach()
+    target_include_directories( psi_vm_containers SYSTEM PUBLIC "${integer_SOURCE_DIR}/include" )
 endfunction()
 
 if ( PSI_VM_CONTAINERS_ONLY )

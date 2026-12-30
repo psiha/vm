@@ -24,10 +24,10 @@
 //------------------------------------------------------------------------------
 #pragma once
 
+#include <psi/vm/allocators/allocator_base.hpp> // detail::throw_out_of_range
 #include <psi/vm/containers/growth_policy.hpp>
 #include <psi/vm/containers/noninitialized_array.hpp>
 #include <psi/vm/containers/is_trivially_moveable.hpp>
-#include <psi/vm/containers/abi.hpp> // detail::throw_out_of_range
 
 #include <boost/assert.hpp>
 #include <boost/config_ex.hpp>
