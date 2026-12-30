@@ -290,7 +290,8 @@ namespace detail
         // new_size: in place where the allocator can, otherwise by moving the
         // `count` elements that are left into a block of the new size. It cannot
         // report a failure: old_block is kept if there is no memory, if a move
-        // throws, or if the new block would not be smaller.
+        // throws, or if the new block is not smaller by more than two blocks of
+        // the same requested size can differ.
         // Cold, like its callers: otherwise Clang -O2 and -O3 build larger programs.
         template <typename T, std::size_t elements_offset = 0>
         [[ nodiscard, gnu::cold ]]
@@ -325,7 +326,7 @@ namespace detail
                 try
                 {
                     auto const smaller{ grow( shell, nullptr, 0, new_size ) };
-                    if ( usable_size<alignment>( shell, smaller.address, new_size ) >= old_size )
+                    if ( std::size_t{ usable_size<alignment>( shell, smaller.address, new_size ) } + usable_size_difference >= old_size )
                     {
                         release( shell, smaller.address, new_size );
                         return kept;
@@ -338,6 +339,18 @@ namespace detail
         }
 
     private:
+        // See malloc_usable_size_difference. It is 0 for an allocator that does not have the constant.
+        static std::size_t constexpr usable_size_difference
+        {
+            []() consteval -> std::size_t
+            {
+                if constexpr ( requires { Shell::usable_size_difference; } )
+                    return Shell::usable_size_difference;
+                else
+                    return 0;
+            }()
+        };
+
         template <typename T, std::size_t elements_offset>
         static T * elements_in( pointer const address ) noexcept { return reinterpret_cast<T *>( reinterpret_cast<std::byte *>( address ) + elements_offset ); }
 
