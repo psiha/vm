@@ -1,16 +1,17 @@
 ////////////////////////////////////////////////////////////////////////////////
 /// psi::vm::sort_keys -- sorting of keys that order as unsigned integers,
-/// through one out-of-line worker per (algorithm, key width).
+/// through one out-of-line worker per (algorithm, order, key width).
 ///
 /// Every call of pdqsort or spreadsort stamps the whole algorithm for its
 /// iterator and comparator types. The result of sorting keys that order as
 /// the unsigned integer their bytes spell does not depend on the type that
 /// spells them, so here every such key type of a width is sorted by one worker
 /// over that width's unsigned integer: a program gets at most one worker per
-/// (algorithm, width) pair, whatever key types it sorts. argsort_keys and
-/// argsort_by_key reuse the 64-bit workers for keys of up to 4 bytes with
-/// 32-bit indices, and add one pdqsort worker per (key width, index width)
-/// pair for the keys that leave no room to pack their index beside them.
+/// (algorithm, order, width), whatever key types it sorts. argsort_keys and
+/// argsort_by_key reuse the ascending 64-bit workers, in both orders, for keys
+/// of up to 4 bytes with 32-bit indices, and add one pdqsort worker per
+/// (key width, index width) pair for the keys that leave no room to pack their
+/// index beside them.
 /// sort_by_key sorts a range of indices by a computed key of up to 64 bits in
 /// bounded memory, through the same 64-bit workers, making no pass over the
 /// items that is not part of the sort.
@@ -180,37 +181,48 @@ namespace key_sort_detail
 /// Sorts the keys in the order of their unsigned reading, ascending unless
 /// std::greater<> is passed (see key_order), by pdqsort unless radix is asked
 /// for. Not stable - which is not observable: keys that compare equal have
-/// the same object representation.
+/// the same object representation. Keys that are in the order already, equal
+/// neighbours included, are only read.
+/// Returns whether it wrote to the keys: false if they were in the order already.
+/// Erasure picks between the fastest descending sort and the least code for both
+/// orders (see comparator_erasure and key_order); it changes nothing for an
+/// ascending one.
 /// noexcept for pdq; for radix only where allocation cannot fail
 /// (PSI_NOEXCEPT_EXCEPT_BADALLOC).
-template <key_sort_algo Algo = key_sort_algo::pdq, sort_key T, key_order Order = std::less<>>
-void sort_keys( std::span<T> const keys, Order = {} ) noexcept( key_sort_detail::key_sort_nothrow<Algo> )
+template <key_sort_algo Algo = key_sort_algo::pdq, comparator_erasure Erasure = default_comparator_erasure, sort_key T, key_order Order = std::less<>>
+bool sort_keys( std::span<T> const keys, Order = {} ) noexcept( key_sort_detail::key_sort_nothrow<Algo> )
 {
-    std::ignore = key_sort_detail::sort_as_uints<Algo, Order>( keys, false );
+    return key_sort_detail::sort_as_uints<Algo, Order, Erasure>( keys, false ).written;
 }
 
 /// Sorts the keys as sort_keys does, in the given order, and moves the first
 /// of each run of equal keys to the front, in that order, as std::unique
 /// does; returns how many keys that is. The keys past that count are left
-/// with unspecified values.
-template <key_sort_algo Algo = key_sort_algo::pdq, sort_key T, key_order Order = std::less<>>
+/// with unspecified values. Keys that are in the order already and all
+/// different are only read. The number does not tell whether that was so: it is
+/// that of the keys passed also when they were all different but not in order.
+template <key_sort_algo Algo = key_sort_algo::pdq, comparator_erasure Erasure = default_comparator_erasure, sort_key T, key_order Order = std::less<>>
 [[ nodiscard ]] std::size_t sort_unique_keys( std::span<T> const keys, Order = {} ) noexcept( key_sort_detail::key_sort_nothrow<Algo> )
 {
-    return key_sort_detail::sort_as_uints<Algo, Order>( keys, true );
+    return key_sort_detail::sort_as_uints<Algo, Order, Erasure>( keys, true ).kept;
 }
 
 /// Sorts and deduplicates a contiguous container of keys and truncates it to
-/// the unique keys. noexcept on the same terms as the span overload, which
-/// takes it that resize() to a smaller size does not throw: true of the
-/// standard and psi::vm containers, whose shrinking resize neither allocates
-/// nor constructs, but a property of the container rather than one checked
-/// here - resize() is noexcept for none of them, as growing allocates.
-template <key_sort_algo Algo = key_sort_algo::pdq, std::ranges::contiguous_range Keys, key_order Order = std::less<>>
+/// the unique keys. Returns whether it changed the container: false if the keys
+/// were in the order already and all different.
+/// noexcept on the same terms as the span overload, which takes it that
+/// resize() to a smaller size does not throw: true of the standard and psi::vm
+/// containers, whose shrinking resize neither allocates nor constructs, but a
+/// property of the container rather than one checked here - resize() is
+/// noexcept for none of them, as growing allocates.
+template <key_sort_algo Algo = key_sort_algo::pdq, comparator_erasure Erasure = default_comparator_erasure, std::ranges::contiguous_range Keys, key_order Order = std::less<>>
 requires( sort_key<std::ranges::range_value_t<Keys>> && requires( Keys & keys ) { keys.resize( std::ranges::size( keys ) ); } )
-void sort_unique_keys( Keys & keys, Order const order = {} ) noexcept( key_sort_detail::key_sort_nothrow<Algo> )
+bool sort_unique_keys( Keys & keys, Order = {} ) noexcept( key_sort_detail::key_sort_nothrow<Algo> )
 {
-    auto const kept{ sort_unique_keys<Algo>( std::span<std::ranges::range_value_t<Keys>>{ keys }, order ) };
-    keys.resize( static_cast<std::ranges::range_size_t<Keys>>( kept ) );
+    auto const [ kept, written ]{ key_sort_detail::sort_as_uints<Algo, Order, Erasure>( std::span<std::ranges::range_value_t<Keys>>{ keys }, true ) };
+    if ( written )
+        keys.resize( static_cast<std::ranges::range_size_t<Keys>>( kept ) );
+    return written;
 }
 
 /// Writes to perm the permutation that sorts the n keys key_of( 0 ), ...,
@@ -501,8 +513,10 @@ namespace key_sort_detail
             }
             if ( shift == 0 )
             {
-                // equal keys, too many to gather: order the items themselves
-                vm::sort( first + static_cast<diff_t>( begin ), first + static_cast<diff_t>( end ), std::less<>{} );
+                // Equal keys, too many to gather: order the items themselves.
+                // The policy is named because its default can differ between
+                // translation units and is no part of this function's name.
+                vm::sort<comparator_erasure::never>( first + static_cast<diff_t>( begin ), first + static_cast<diff_t>( end ), std::less<>{} );
                 continue;
             }
             // Partition in place on the next digit (American flag sort).
