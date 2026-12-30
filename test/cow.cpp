@@ -2007,7 +2007,7 @@ TEST( bptree_cow, benchmark_commit_of_a_small_change )
 } // bptree_cow.benchmark_commit_of_a_small_change
 
 // What the OS's own dirty-page tracking costs per commit, for comparison with
-// the dirty_node_set above: one batch query over the clone's whole mapping,
+// the bit per node above: one batch query over the clone's whole mapping,
 // then a lookup per page.  Kernel tracking exists on Linux and Windows and not
 // on macOS, which is why it cannot be the only mechanism.
 TEST( bptree_cow, benchmark_kernel_dirty_tracking )
@@ -2102,7 +2102,7 @@ TEST( bptree_cow, benchmark_bit_vs_byte_per_node )
             sequence[ i ] = ( i % 3 ) ? leaf( rng ) : inner( rng );
     }
 
-    dirty_node_set bits; byte_per_node bytes;
+    dynamic_bitset bits( nodes ); byte_per_node bytes;
     std::uint64_t bit_mark_ns{ 0 }, byte_mark_ns{ 0 }, bit_scan_ns{ 0 }, byte_scan_ns{ 0 };
     std::uint64_t sink{ 0 };
 
@@ -2110,7 +2110,7 @@ TEST( bptree_cow, benchmark_bit_vs_byte_per_node )
     {
         auto const mark_bits{ [ & ]
         {
-            bits.reset( nodes );
+            bits.reset();
             auto const t0{ std::chrono::steady_clock::now() };
             for ( auto const i : sequence ) bits.set( i );
             bit_mark_ns += static_cast<std::uint64_t>( std::chrono::duration_cast<std::chrono::nanoseconds>( std::chrono::steady_clock::now() - t0 ).count() );
@@ -2126,11 +2126,11 @@ TEST( bptree_cow, benchmark_bit_vs_byte_per_node )
         if ( block % 2 ) { mark_bytes(); mark_bits(); } else { mark_bits(); mark_bytes(); }
 
         // the scan, with a single node dirty - what a commit of a small change does
-        bits.reset( nodes ); bits.set( nodes - 7 );
+        bits.reset(); bits.set( nodes - 7 );
         bytes.reset( nodes ); bytes.set( nodes - 7 );
         {
             auto const t0{ std::chrono::steady_clock::now() };
-            for ( auto i{ bits.next_set( 0 ) }; i < nodes; i = bits.next_set( i + 1 ) ) sink += i + 1;
+            for ( auto i{ bits.find_first() }; i < nodes; i = bits.find_first( i + 1 ) ) sink += i + 1;
             bit_scan_ns += static_cast<std::uint64_t>( std::chrono::duration_cast<std::chrono::nanoseconds>( std::chrono::steady_clock::now() - t0 ).count() );
         }
         {

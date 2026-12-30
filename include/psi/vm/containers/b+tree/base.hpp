@@ -8,6 +8,7 @@
 ////////////////////////////////////////////////////////////////////////////////
 
 #include <psi/vm/containers/comparator_traits.hpp>
+#include <psi/vm/containers/dynamic_bitset.hpp>
 #include <psi/vm/containers/heap_vector.hpp>
 #include <psi/vm/containers/vm_vector.hpp>
 #include <psi/vm/align.hpp>
@@ -230,52 +231,6 @@ struct [[ clang::trivial_abi ]] unique_nonowned_ptr {
 
 
 ////////////////////////////////////////////////////////////////////////////////
-/// \class dirty_node_set
-///
-/// Which nodes a transaction has written, kept BESIDE the node pool rather than
-/// as a bit inside each node.
-///
-/// A commit has to find the changed nodes.  With the bit in the node, finding
-/// them means reading one byte out of every node in the tree - and on a
-/// copy-on-write clone that read is also what faults each of those pages in, so
-/// a commit of one changed node pays for the whole tree.  A bit per node is 8
-/// KiB per 64 Ki nodes (a 32 MiB tree at 512-byte nodes), which the scan walks
-/// as words, so the search for the changed nodes costs a few cache lines
-/// instead of the pool.
-///
-/// The same argument as keeping an allocator's free list out of the blocks it
-/// tracks, and it is the portable one: kernel-level dirty page tracking exists
-/// on Linux and Windows but not on macOS.
-////////////////////////////////////////////////////////////////////////////////
-
-class dirty_node_set
-{
-public:
-    using word_t = std::uint64_t;
-    static constexpr std::uint32_t word_bits{ 64 };
-
-    void reset( std::size_t nodes );          // size to `nodes`, all clean
-    void grow ( std::size_t nodes );          // keep what is set, cover `nodes`
-    void clear() noexcept;
-
-    void set  ( std::uint32_t node ) noexcept;
-    void unset( std::uint32_t node ) noexcept;
-    [[ nodiscard ]] bool test( std::uint32_t node ) const noexcept;
-
-    [[ nodiscard ]] std::uint32_t count() const noexcept;
-
-    /// The first set node at or after `from`, or `past_the_end()` - so a commit
-    /// walks what changed without looking at what did not.
-    [[ nodiscard ]] std::uint32_t next_set( std::uint32_t from ) const noexcept;
-    [[ nodiscard ]] std::uint32_t past_the_end() const noexcept;
-
-private:
-    // The library's own vector: this grows every time the node pool does, and
-    // that is the operation it expands in place instead of reallocating.
-    heap_vector<word_t> words_;
-}; // class dirty_node_set
-
-////////////////////////////////////////////////////////////////////////////////
 /// \struct commit_options
 ///
 /// How bptree_base::commit_to( target, scheduler, options ) cuts its copy up.
@@ -389,7 +344,7 @@ public:
     // returned.  (A std::execution scheduler would be driven with
     // sync_wait( bulk( schedule( sch ), n, f ) ) in its place.)  f is noexcept and
     // takes no locks; the chunks are disjoint node ranges whose bounds are
-    // multiples of dirty_node_set::word_bits, so no word of the target's dirty set
+    // multiples of dynamic_bitset::word_bits, so no word of the target's dirty set
     // is shared between two chunks.
     //
     // The growth of the target's pool is all that can fail (it throws): it comes
@@ -402,7 +357,7 @@ public:
         auto const plan{ commit_begin( target ) };
         if ( !plan.proceed )
             return;
-        auto constexpr word_bits{ dirty_node_set::word_bits };
+        auto constexpr word_bits{ dynamic_bitset::word_bits };
         auto const node_count{ plan.node_count };
         // A tree of no more nodes than one chunk cannot hold more dirty ones:
         // its dirty set is not counted.
@@ -674,7 +629,7 @@ protected:
         }
 
         // A node carries no dirty bit: which nodes a transaction wrote is the
-        // tree's dirty_node_set, see the class comment there.
+        // tree's dirty_, see the comment there.
 
 #   ifndef __clang__ // https://github.com/llvm/llvm-project/issues/36032
         // merely to prevent slicing (in return-node-by-ref cases)
@@ -1132,7 +1087,7 @@ private:
 
 protected:
     // Records what a mutation did to the storage, so const like the node
-    // mutators that call it.  The bit lives in dirty_ (see dirty_node_set), not
+    // mutators that call it.  The bit lives in dirty_ (see there), not
     // in the node.  Prefer the slot overload wherever the caller already knows
     // which node it is holding: deriving the slot back from the address is
     // needless there.
@@ -1144,7 +1099,21 @@ protected:
         mark_dirty( slot );
     }
 
-    mutable dirty_node_set dirty_; // which nodes this tree has written - see dirty_node_set
+    // Which nodes a transaction has written, a bit for every node of the pool,
+    // kept BESIDE the pool rather than as a bit inside each node.
+    //
+    // A commit has to find the changed nodes.  With the bit in the node, finding
+    // them means reading one byte out of every node in the tree - and on a
+    // copy-on-write clone that read is also what faults each of those pages in,
+    // so a commit of one changed node pays for the whole tree.  A bit per node
+    // is 8 KiB per 64 Ki nodes (a 32 MiB tree at 512-byte nodes), which the scan
+    // walks as words, so the search for the changed nodes costs a few cache
+    // lines instead of the pool.
+    //
+    // The same argument as keeping an allocator's free list out of the blocks it
+    // tracks, and it is the portable one: kernel-level dirty page tracking
+    // exists on Linux and Windows but not on macOS.
+    mutable dynamic_bitset dirty_;
     unique_nonowned_ptr<header> p_hdr_; // cached pointer to header in mapped storage (compilers/clang still unable to fully optimize away the vm::header_data code)
     node_pool nodes_;
     // Free nodes whose pages release_free_nodes() handed back, ascending (so

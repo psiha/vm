@@ -13,6 +13,7 @@
 #include <psi/vm/allocators/crt_memory.hpp>
 #include <psi/vm/allocators/memory.hpp>
 #include <psi/vm/containers/box.hpp>
+#include <psi/vm/containers/dynamic_bitset.hpp>
 #include <psi/vm/containers/flat_set.hpp>
 #include <psi/vm/containers/heap_vector.hpp>
 #include <psi/vm/containers/small_vector.hpp>
@@ -22,6 +23,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <new>
 #include <string>
@@ -49,6 +51,15 @@ namespace
         if ( ( known->second > 16 ) || ( alignment > 16 ) )
             EXPECT_EQ( known->second, alignment );
     }
+
+    // What a new block and the new part of an enlarged one hold is unspecified:
+    // here it is never zero, so that nobody relies on it.
+    void fill_new_part( void * const block, std::size_t const old_size, std::size_t const alignment )
+    {
+        auto const size{ psi::vm::detail::crt_usable_size( block, alignment ) };
+        if ( size > old_size )
+            std::memset( static_cast<std::byte *>( block ) + old_size, 0xA5, size - old_size );
+    }
 } // anonymous namespace
 
 namespace psi::vm::memory
@@ -60,6 +71,7 @@ namespace psi::vm::memory
             return nullptr;
         ++allocations;
         auto * const block{ detail::crt_allocate( size, alignment ) };
+        fill_new_part( block, 0, alignment );
         blocks[ block ] = alignment;
         return block;
     }
@@ -72,7 +84,9 @@ namespace psi::vm::memory
             return ( size <= detail::crt_usable_size( block, alignment ) ) ? block : nullptr;
         ++reallocations;
         blocks.erase( block );
+        auto const old_size{ detail::crt_usable_size( block, alignment ) };
         auto * const resized{ detail::crt_reallocate( block, size, alignment ) };
+        fill_new_part( resized, old_size, alignment );
         blocks[ resized ] = alignment;
         return resized;
     }
@@ -208,6 +222,39 @@ TEST( memory_replacement_of, small_blocks_with_a_16_byte_alignment )
     grow_and_empty( aligned_heap_vector ( 1 ) );
     grow_and_empty( aligned_small_vector{} );
     grow_and_empty( aligned_small_vector( 2 ) );
+}
+
+TEST( memory_replacement_of, a_dynamic_bitset )
+{
+    {
+        auto const bits{ 100U * dynamic_bitset::word_bits };
+        dynamic_bitset set( bits );
+        EXPECT_EQ( blocks.size(), 1U );
+        EXPECT_TRUE( set.none() );
+        set.set( 3 );
+        set.resize( 2 * bits );
+        EXPECT_EQ( set.count(), 1U ) << "added bits are clear";
+        set.resize( 5 );
+        set.resize( 2 * bits );
+        EXPECT_EQ( set.count(), 1U ) << "those in memory that was kept too";
+
+#   if PSI_MALLOC_OVERCOMMIT != PSI_OVERCOMMIT_Full // under it they may not refuse
+        auto const same{ set };
+        refuse = true;
+        EXPECT_THROW( set.resize( 100 * bits )   , std::bad_alloc );
+        EXPECT_EQ( set, same );
+        EXPECT_THROW( dynamic_bitset other( bits ), std::bad_alloc );
+        EXPECT_THROW( dynamic_bitset other( set  ), std::bad_alloc );
+        dynamic_bitset target( std::move( set ) ); // needs none
+        EXPECT_THROW( set = same, std::bad_alloc );
+        EXPECT_EQ( set   , dynamic_bitset{} );
+        EXPECT_EQ( target, same             );
+        refuse = false;
+        set = target;
+        EXPECT_EQ( set, same );
+#   endif
+    }
+    EXPECT_TRUE( blocks.empty() );
 }
 
 TEST( memory_replacement_of, other_users )

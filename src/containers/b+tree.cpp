@@ -42,7 +42,7 @@ bptree_base::bptree_base() noexcept = default;
 void bptree_base::clear() noexcept
 {
     nodes_.clear();
-    dirty_.reset( 0 );
+    dirty_.resize( 0 );
     released_.clear();
     freed_in_bulk_ = 0;
     update_cached_pointers(); // required for targets which cannot downsize mappings but have to unmap-remap (e.g. Windows)
@@ -105,14 +105,13 @@ void bptree_base::init_fresh_pool( std::uint32_t const initial_capacity_as_numbe
     freed_in_bulk_ = 0;
     cow_group_.leave(); // fresh storage: no clone maps it
     if ( initial_capacity_as_number_of_nodes ) {
-        dirty_.reset( nodes_.size() ); // sized before anything can mark
         assign_nodes_to_free_pool( 0 );
         // assign_nodes_to_free_pool() threads the pool through free(),
         // which marks every node it writes.  Here those marks mean nothing:
         // the tree has just been created, so there is no target a COW clone
         // of it could owe those nodes to, and the storage already holds
         // what they say.
-        dirty_.clear();
+        dirty_.reset();
     }
 }
 
@@ -167,68 +166,6 @@ bptree_base::node_slot::value_type bptree_base::used_number_of_nodes() const noe
 
 std::uint32_t bptree_base::nodes_used    () const noexcept { return used_number_of_nodes(); }
 std::uint32_t bptree_base::nodes_reserved() const noexcept { return static_cast<std::uint32_t>( nodes_.size() ); }
-//--- dirty_node_set -----------------------------------------------------------
-// All of it lives here rather than in the header: the build is LTO'd, so the
-// marking path still inlines, and the class does not have to be read to use the
-// tree.
-void dirty_node_set::reset( std::size_t const nodes )
-{
-    words_.clear();
-    words_.resize( ( nodes + word_bits - 1 ) / word_bits, word_t{ 0 } );
-}
-void dirty_node_set::grow( std::size_t const nodes )
-{
-    words_.resize( ( nodes + word_bits - 1 ) / word_bits, word_t{ 0 } );
-}
-void dirty_node_set::clear() noexcept
-{
-    std::ranges::fill( words_, word_t{ 0 } );
-}
-void dirty_node_set::set( std::uint32_t const node ) noexcept
-{
-    auto const word{ node / word_bits };
-    BOOST_ASSUME( word < words_.size() );
-    words_[ word ] |= word_t{ 1 } << ( node % word_bits );
-}
-void dirty_node_set::unset( std::uint32_t const node ) noexcept
-{
-    auto const word{ node / word_bits };
-    if ( word < words_.size() ) [[ likely ]]
-        words_[ word ] &= ~( word_t{ 1 } << ( node % word_bits ) );
-}
-bool dirty_node_set::test( std::uint32_t const node ) const noexcept
-{
-    auto const word{ node / word_bits };
-    return ( word < words_.size() ) && ( ( words_[ word ] >> ( node % word_bits ) ) & 1 );
-}
-std::uint32_t dirty_node_set::count() const noexcept
-{
-    std::uint32_t n{ 0 };
-    for ( auto const w : words_ )
-        n += static_cast<std::uint32_t>( std::popcount( w ) );
-    return n;
-}
-std::uint32_t dirty_node_set::past_the_end() const noexcept
-{
-    return static_cast<std::uint32_t>( words_.size() * word_bits );
-}
-std::uint32_t dirty_node_set::next_set( std::uint32_t const from ) const noexcept
-{
-    auto word{ from / word_bits };
-    if ( word >= words_.size() ) [[ unlikely ]]
-        return past_the_end();
-    // the first word starts at `from`, the rest are whole - a word of clean
-    // nodes is skipped by a single test.
-    auto bits{ words_[ word ] & ( ~word_t{ 0 } << ( from % word_bits ) ) };
-    while ( !bits )
-    {
-        if ( ++word >= words_.size() ) [[ unlikely ]]
-            return past_the_end();
-        bits = words_[ word ];
-    }
-    return static_cast<std::uint32_t>( word * word_bits + static_cast<std::uint32_t>( std::countr_zero( bits ) ) );
-}
-
 std::uint32_t bptree_base::nodes_dirty   () const noexcept { return dirty_.count(); }
 std::span<std::byte const> bptree_base::node_pool_bytes() const noexcept
 {
@@ -711,7 +648,7 @@ bptree_base::new_node()
         return node( slot );
     }
     auto & new_nd{ nodes_.emplace_back() };
-    dirty_.grow( nodes_.size() ); // emplace_back does not go through update_cached_pointers before the mark below
+    dirty_.resize( nodes_.size() ); // emplace_back does not go through update_cached_pointers before the mark below
     BOOST_ASSUME( !new_nd.num_vals );
     BOOST_ASSUME( !new_nd.left     );
     BOOST_ASSUME( !new_nd.right    );
@@ -829,8 +766,8 @@ std::uint32_t bptree_base::release_free_nodes()
     auto const node_count    { static_cast<node_slot::value_type>( nodes_.size() ) };
 
     // allocations first: nothing below may fail half way through the list
-    dirty_node_set on_free_list; on_free_list.reset( node_count );
-    dirty_node_set released    ; released    .reset( node_count );
+    dynamic_bitset on_free_list( node_count );
+    dynamic_bitset released    ( node_count );
     for ( auto slot{ hdr().free_list_ }; slot; slot = node( slot ).right )
         on_free_list.set( *slot );
     for ( auto const slot : released_ )
@@ -908,7 +845,7 @@ void bptree_base::update_cached_pointers() noexcept {
     // Every path that attaches, remaps or grows the pool comes through here, so
     // this is where the dirty set - which is indexed by node - is kept in step
     // with it.  Nothing may mark a node before its bit exists.
-    dirty_.grow( nodes_.size() );
+    dirty_.resize( nodes_.size() );
     update_dbg_helpers();
 }
 void bptree_base::update_dbg_helpers() noexcept {
@@ -969,17 +906,17 @@ bptree_base::bptree_base( bptree_base const & source )
     if ( nodes_.has_attached_storage() )
     {
         cow_group_.join( source.cow_group_ );
-        update_cached_pointers();
         // A clone starts owing its target nothing: what it must commit is what
         // IT writes from here on, not what the source wrote before the clone.
-        dirty_.reset( nodes_.size() );
+        // So dirty_ is not copied: this makes it a clean one of the right size.
+        update_cached_pointers();
     }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
 // commit_to(): commit a COW clone's changes back to the target tree.
 //
-// Selective dirty-node copy: uses the dirty_node_set (set by mark_dirty() on
+// Selective dirty-node copy: uses dirty_ (set by mark_dirty() on
 // every mutation) to skip clean nodes entirely.  Only dirty nodes are copied
 // into the target.  In debug builds a memcmp cross-check validates the set
 // (catches missing mark_dirty() calls).
@@ -1004,7 +941,7 @@ bptree_base::commit_plan bptree_base::commit_begin( bptree_base & target ) const
     if ( nodes_.size() > target.nodes_.size() )
     {
         target.nodes_.storage_grow_to( nodes_.size() );
-        target.dirty_.grow( target.nodes_.size() );
+        target.dirty_.resize( target.nodes_.size() );
     }
 
     auto const src_mapped{ nodes_.mapped_size() };
@@ -1027,7 +964,7 @@ bptree_base::commit_plan bptree_base::commit_begin( bptree_base & target ) const
 
     // Node area: visit the nodes this tree wrote, and only those.  The pool
     // itself is never walked - that is the whole point of keeping the bits
-    // outside the nodes (dirty_node_set), because walking it here would fault
+    // outside the nodes (dirty_), because walking it here would fault
     // in every page of a copy-on-write clone to find the few that moved.
     return { true, static_cast<node_slot::value_type>( std::min( nodes_.size(), target.nodes_.size() ) ) };
 }
@@ -1041,10 +978,10 @@ void bptree_base::commit_copy_range( bptree_base & target, node_slot::value_type
     auto const stride   { static_cast<std::size_t>( node_size ) };
     auto const * const src_nodes{ nodes_.data() };
     auto       * const tgt_nodes{ target.nodes_.data() };
-    for ( auto i{ dirty_.next_set( first ) }; i < end; i = dirty_.next_set( i + 1 ) )
+    for ( auto i{ dirty_.find_first( first ) }; i < end; i = dirty_.find_first( i + 1 ) )
     {
         std::memcpy( &tgt_nodes[ i ], &src_nodes[ i ], stride );
-        target.dirty_.unset( i ); // the target now holds what this node says
+        target.dirty_.reset( i ); // the target now holds what this node says
     }
 }
 

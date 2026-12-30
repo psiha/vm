@@ -64,6 +64,7 @@ set( vm_test_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/cow.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/detail_namespace.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/discard.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/dynamic_bitset.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/strided_view.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/file_allocated_size.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/file_users.cpp"
