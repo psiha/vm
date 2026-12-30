@@ -257,6 +257,8 @@ public:
     [[ nodiscard ]] bool operator==( dynamic_bitset const & ) const noexcept;
 
 private:
+    friend class ranked_bitset; // keeps its counts in the memory behind the words
+
     [[ gnu::const ]] static constexpr word_t bit( size_type const position ) noexcept { return word_t{ 1 } << ( position % word_bits ); }
 
     [[ nodiscard ]] word_t & word_of( size_type const position ) const noexcept // (const for test(); private, so no const set is changed)

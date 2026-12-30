@@ -80,6 +80,7 @@ set( vm_test_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/ordered_assign.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/page_size.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/populate.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ranked_bitset.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/reserving_mapped_view.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/refused_growth.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/resizable_mapping.cpp"

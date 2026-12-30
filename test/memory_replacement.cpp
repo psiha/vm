@@ -16,6 +16,7 @@
 #include <psi/vm/containers/dynamic_bitset.hpp>
 #include <psi/vm/containers/flat_set.hpp>
 #include <psi/vm/containers/heap_vector.hpp>
+#include <psi/vm/containers/ranked_bitset.hpp>
 #include <psi/vm/containers/small_vector.hpp>
 #include <psi/vm/containers/thin_vector.hpp>
 
@@ -252,6 +253,34 @@ TEST( memory_replacement_of, a_dynamic_bitset )
         refuse = false;
         set = target;
         EXPECT_EQ( set, same );
+#   endif
+    }
+    EXPECT_TRUE( blocks.empty() );
+}
+
+TEST( memory_replacement_of, a_ranked_bitset )
+{
+    {
+        auto const bits{ 100U * dynamic_bitset::word_bits };
+        dynamic_bitset set( bits, true );
+        auto const same{ set };
+#   if PSI_MALLOC_OVERCOMMIT != PSI_OVERCOMMIT_Full // under it they may not refuse
+        refuse = true;
+        EXPECT_THROW( ranked_bitset other( std::move( set ) ), std::bad_alloc );
+        EXPECT_EQ( set, same );
+        refuse = false;
+#   endif
+        ranked_bitset const ranked{ std::move( set ) };
+        EXPECT_EQ( blocks.size(), 2U ) << "one for the words and the counts";
+        EXPECT_EQ( ranked.rank( bits - 1 ), bits - 1 );
+        ranked_bitset copy{ ranked };
+        EXPECT_EQ( copy.rank( bits - 1 ), bits - 1 );
+#   if PSI_MALLOC_OVERCOMMIT != PSI_OVERCOMMIT_Full
+        copy = ranked_bitset{ dynamic_bitset( 7 ) };
+        refuse = true;
+        EXPECT_THROW( copy = ranked, std::bad_alloc );
+        refuse = false;
+        EXPECT_EQ( copy.size(), 7U );
 #   endif
     }
     EXPECT_TRUE( blocks.empty() );
