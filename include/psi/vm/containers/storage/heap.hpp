@@ -29,6 +29,7 @@
 #include <psi/vm/containers/complete.hpp>
 #include <psi/vm/containers/growth_policy.hpp>
 #include <psi/vm/containers/is_trivially_moveable.hpp>
+#include <psi/vm/containers/ordered_pointer.hpp>
 #include <psi/vm/containers/trivially_destructible_after_move.hpp>
 
 #include <psi/build/attributes.hpp>
@@ -37,6 +38,7 @@
 #include <boost/assert.hpp>
 
 #include <algorithm>
+#include <atomic> // std::memory_order
 #include <cstddef>
 #include <cstdint>
 #include <cstring> // memcpy
@@ -500,21 +502,14 @@ public:
 
     constexpr heap_storage( heap_storage && other ) noexcept
         : shell_t{ static_cast<shell_t &&>( other ) }
-        , p_array_ { other.p_array_  }
-        , size_    { other.size_     }
-        , capacity_{ other.capacity_ }
-    { other.mark_freed(); }
+    { p_array_ = take_block( other ); }
 
     constexpr heap_storage & operator=( heap_storage && other ) noexcept
     {
         if ( p_array_ )
             storage_free();
-        static_cast<shell_t &>( *this ) = static_cast<shell_t &&>( other );
-        p_array_  = other.p_array_;
-        size_     = other.size_;
-        if constexpr ( options.cache_capacity )
-            capacity_ = other.capacity_;
-        other.mark_freed();
+        shell() = std::move( other.shell() );
+        p_array_ = take_block( other );
         return *this;
     }
 
@@ -528,7 +523,9 @@ public:
         }
         else
         {
-            return empty() ? size_type{} : usable_capacity( size_ );
+            // The block's, not the elements': a block without elements (after
+            // reserve() or clear()) has its capacity too.
+            return p_array_ ? usable_capacity( size_ ) : size_type{};
         }
     }
 
@@ -536,6 +533,7 @@ public:
 
     [[ nodiscard, gnu::pure, gnu::assume_aligned( alignment ) ]] value_type       * data()       noexcept { return std::assume_aligned<alignment>( p_array_ ); }
     [[ nodiscard, gnu::pure, gnu::assume_aligned( alignment ) ]] value_type const * data() const noexcept { return std::assume_aligned<alignment>( p_array_ ); }
+    [[ nodiscard                                              ]] value_type const * data( std::memory_order const order ) const noexcept { return detail::ordered_load( p_array_, order ); }
 
     void reserve( size_type const new_capacity )
     {
@@ -713,6 +711,13 @@ public:
     }
 #endif
 
+    //! See vector::assign( vector &&, std::memory_order ).
+    void storage_assign( heap_storage && source, std::memory_order const order ) noexcept
+    {
+        shell() = std::move( source.shell() );
+        detail::ordered_store( p_array_, take_block( source ), order );
+    }
+
     void storage_free() noexcept
     {
         if constexpr ( shell_path )
@@ -723,6 +728,20 @@ public:
     }
 
 private:
+    // Takes source's size and capacity, leaves source without a block and returns
+    // the block, for the caller to put in p_array_: last, so that an ordered
+    // store of it makes the rest visible. The allocator is the caller's to take,
+    // before this.
+    [[ nodiscard ]]
+    constexpr pointer take_block( heap_storage & source ) noexcept
+    {
+        size_     = source.size_;
+        capacity_ = source.capacity_;
+        auto const block{ source.p_array_ };
+        source.mark_freed();
+        return block;
+    }
+
     // Makes a block of the allocator this storage's memory: sets the pointer and,
     // when the capacity is cached, the capacity: the request or, when the
     // allocator reports a larger usable size, that.

@@ -75,6 +75,7 @@ set( vm_test_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/lookup_threshold.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/memory.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/mmap_threshold.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ordered_assign.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/page_size.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/populate.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/reserving_mapped_view.cpp"
@@ -153,6 +154,8 @@ set_target_properties(
 PSI_target_fix_debug_symbols_for_osx_lto( vm_unit_tests )
 
 add_test( "vm_unit_tests" vm_unit_tests )
+# GoogleTest succeeds when a filter (GTEST_FILTER) selects no test.
+set_tests_properties( vm_unit_tests PROPERTIES FAIL_REGULAR_EXPRESSION "Running 0 tests" )
 
 # A test that needs a program of its own, because it replaces functions of the
 # whole program. It is built with vm_unit_tests.

@@ -69,6 +69,39 @@ The container system is built on a single **`vector<Storage, Growth>`** class te
 | `small_vector<T, N>` | `= vector<sbo_hybrid<T, N>>` | Inline (stack) buffer with heap spill. Three layout modes: *embedded* (default, sz_ packed inside union), *compact* (MSB tag), *compact_lsb* (LSB tag, optimal LE addressing). Layout auto-selected or explicitly configured via `sbo_options` |
 | `strided_vector<T, MaxStride>` | — | Vector of runtime-fixed-extent entries: each entry is `stride` consecutive `T`s in a flat contiguous buffer, exposed via a deep-copy proxy reference. `MaxStride` (default 64) bounds the stride at compile time, from which the stride integer type and value_type storage are derived automatically. Supports `std::sort`, `std::reverse`, `std::rotate`, and other permuting algorithms via `iter_swap` / `iter_move` customization points |
 
+### Filling a value once, under readers
+
+One thread can fill a `box`, a `thin_vector` or a `heap_vector` while other threads check it, without a lock or a separate flag. Its pointer is the flag: null means not filled.
+
+| Type | Check | Fill |
+|------|-------|------|
+| `box<T>` | `!b.empty( std::memory_order_acquire )` | `b.publish( std::move( source ) )` |
+| `thin_vector`, `heap_vector` | `v.data( std::memory_order_acquire ) != nullptr` | `v.publish( std::move( source ) )` |
+
+```cpp
+mutable std::mutex       mutex_;
+mutable heap_vector<int> values_;
+
+std::span<int const> values() const
+{
+    if ( !values_.data( std::memory_order_acquire ) )
+    {
+        std::lock_guard const lock{ mutex_ }; // one builder at a time
+        if ( !values_.data( std::memory_order_relaxed ) )
+            values_.publish( compute() );
+    }
+    return values_; // plain reads
+}
+```
+
+- After a check with `std::memory_order_acquire` that finds the value, everything in it can be read with plain accesses. With `std::memory_order_relaxed` the check only answers the question. After a check that finds nothing, nothing else, such as the size of a vector, may be read.
+- `publish( source )` is `assign( source, std::memory_order_release )`. For `seq_cst` use `assign` with that order. `publish` has no order that could be left out, while a vector's `assign` without its order compiles and is not safe under readers.
+- The check takes `relaxed`, `acquire` or `seq_cst`, and `assign` takes `release` or `seq_cst`. Anything else is a programming error, which is asserted.
+- **A vector is filled while it has a block**, and `publish` gives it one also when there are no elements. An operation that releases memory or exchanges blocks, such as `shrink_to_fit()`, can take the block away. The comment of `assign( vector &&, std::memory_order )` in `vector.hpp` lists which operations keep the block and which can lose it. A copy of an empty vector need not have a block, so fill the copy with `publish` too. Once there are no readers, `v = vector_type{}` makes a vector not filled again.
+- Only a target that is not filled can be filled. That is a precondition: it is asserted, and without assertions breaking it is undefined behaviour. While there are readers a filled value may not be changed, replaced, moved from or destroyed: no memory order says when the last reader is done with the old one.
+- What the value contains does not become thread safe.
+- `fc_vector`, `small_vector`, `mmap_threshold_vector` and `vm_vector` have no single pointer that could decide, so neither `publish` nor the `assign` with an order compiles for them. A `box` of one works.
+
 ### Allocators
 
 All heap-based storage uses allocators derived from the `allocator_base<Derived, T, sz_t>` CRTP base, which provides the [N2045](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2006/n2045.html) "Version 2" allocator interface (`allocation_command`, `allocate_at_least`, single-node allocation, and generic resize dispatch).
@@ -302,6 +335,7 @@ include/psi/vm/
 │   │   ├── fixed.hpp       fixed_storage (inline, compile-time capacity)
 │   │   └── sbo_hybrid.hpp  sbo_hybrid (inline buffer + heap spill, 3 layout modes)
 │   ├── fwd.hpp             Declarations of vector, thin_vector and box
+│   ├── ordered_pointer.hpp Load and store of an owner's pointer with a memory order
 │   ├── box.hpp             box<T> (one value on the heap, copied with its owner)
 │   ├── vector.hpp          vector<Storage, Growth> unified template
 │   ├── heap_vector.hpp     heap_vector<T> type alias (= vector<heap_storage<T>>)

@@ -20,9 +20,11 @@
 
 #include <psi/vm/allocators/default_allocator.hpp>
 #include <psi/vm/containers/fwd.hpp>
+#include <psi/vm/containers/ordered_pointer.hpp>
 
 #include <boost/assert.hpp>
 
+#include <atomic> // std::memory_order
 #include <cstddef>
 #include <memory>
 #include <new>
@@ -51,6 +53,9 @@ namespace psi::vm
 /// moves the one pointer that owns the value. An empty box may only be
 /// destroyed, copied, moved, assigned to, or asked `empty()`; reading it is a
 /// programming error.
+///
+/// Threads can read a box while one thread fills it, once: see publish()
+/// and the ordered empty().
 ///
 /// The value comes from default_allocator, with T's alignment.
 ////////////////////////////////////////////////////////////////////////////////
@@ -93,6 +98,33 @@ public:
     }
 
     [[ nodiscard ]] bool empty() const noexcept { return p_ == nullptr; }
+    //! The same question from a thread that may race the one that fills the box
+    //! with the ordered assign(). After `false` with std::memory_order_acquire
+    //! the value can be read; std::memory_order_relaxed only answers. The order
+    //! is relaxed, acquire or seq_cst.
+    [[ nodiscard ]] bool empty( std::memory_order const order ) const noexcept { return detail::ordered_load( p_, order ) == nullptr; }
+
+    //! Fills an empty box that other threads may be asking empty( order ), with
+    //! std::memory_order_release (or seq_cst). One thread at a time may do it,
+    //! and as long as there are readers nothing may change the box or its value
+    //! afterwards.
+    //! That the box is empty is a precondition: it is asserted, and without
+    //! assertions breaking it is undefined behaviour. There is no such operation
+    //! for a full box: a reader could still be using the old value, and no
+    //! memory order says when it can be freed.
+    void assign( box && source, std::memory_order const order ) noexcept
+    requires( options.empty_by_default && options.shallow_moves )
+    {
+        BOOST_ASSERT_MSG(  empty()       , "the ordered assign only fills an empty box" );
+        BOOST_ASSERT_MSG( !source.empty(), "there is no value to fill the box with" );
+        detail::ordered_store( p_, std::exchange( source.p_, nullptr ), order );
+    }
+    //! The ordered assign() with std::memory_order_release.
+    void publish( box && source ) noexcept
+    requires( options.empty_by_default && options.shallow_moves )
+    {
+        assign( std::move( source ), std::memory_order_release );
+    }
 
     [[ nodiscard ]] T       & get       ()       noexcept { BOOST_ASSERT( p_ ); return *p_; }
     [[ nodiscard ]] T const & get       () const noexcept { BOOST_ASSERT( p_ ); return *p_; }
