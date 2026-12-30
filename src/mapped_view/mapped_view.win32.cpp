@@ -15,6 +15,7 @@
 ////////////////////////////////////////////////////////////////////////////////
 //------------------------------------------------------------------------------
 #include "mapped_view.win32.hpp"
+#include "view_report.hpp"
 #include "../allocation/allocation.impl.hpp"
 #include "../allocation/expand_win32.hpp"
 
@@ -23,8 +24,6 @@
 #include <psi/vm/mapped_view/ops.hpp>
 
 #include <boost/assert.hpp>
-
-#include <algorithm>
 
 #ifndef NDEBUG
 #include <cstdio> // for fputs
@@ -194,11 +193,15 @@ BOOST_ATTRIBUTES( BOOST_EXCEPTIONLESS, BOOST_RESTRICTED_FUNCTION_L1 )
 void unmap( mapped_span const view, std::size_t const trailing_placeholder_size ) noexcept
 {
     if ( !view.empty() )
+    {
+        detail::report_unmapped( view );
         unmap_concatenated( view.data(), view.size(), trailing_placeholder_size );
+    }
 }
 
 void unmap_partial( mapped_span const range ) noexcept
 {
+    detail::report_unmapped( range );
     // Windows does not offer this functionality (altering VMAs), the best
     // we can do is:
     discard( range );
@@ -218,53 +221,6 @@ void discard( mapped_span const range ) noexcept
 
 namespace
 {
-    /// FlushViewOfFile() only accepts a range lying within a *single* mapped
-    /// view: handed a range that crosses into the next one it does nothing and
-    /// fails with ERROR_INVALID_ADDRESS. A mapping grown in place is exactly
-    /// such a chain of adjacent views (expand_win32.hpp's
-    /// try_placeholder_expand() maps the extra pages over the trailing
-    /// placeholder, i.e. as a separate view), and the resulting span - although
-    /// perfectly contiguous to read and write through - then spans several.
-    ///
-    /// A mapping that was never grown in place is a single view, so try the
-    /// whole range first: that costs no boundary queries at all and is the only
-    /// call the common case ever makes. The chained case rejects the whole-range
-    /// call up front - measured for chains of 2 to 8 views, all failing with
-    /// ERROR_INVALID_ADDRESS and never a partial success - so the fallback walk
-    /// below cannot miss a piece (and flushing an already clean piece is a
-    /// no-op regardless).
-    ///
-    /// query_vm() reports one region per view (regions are never coalesced
-    /// across distinct views, even where state/protection match), which makes
-    /// it the boundary oracle for that walk.
-    [[ nodiscard ]] bool flush_per_view( mapped_span const range, auto const flush_view ) noexcept
-    {
-        if ( flush_view( range.data(), range.size() ) ) [[ likely ]]
-            return true;
-        if ( ::GetLastError() != ERROR_INVALID_ADDRESS )
-            return false; // a genuine failure on a single view, not a chain
-
-        auto *   p        { range.data() };
-        auto     remaining{ range.size() };
-        while ( remaining )
-        {
-            auto const info{ detail::query_vm( p ) };
-            auto const offset_into_region{ static_cast<std::size_t>( p - static_cast<std::byte const *>( info.BaseAddress ) ) };
-            BOOST_ASSERT( info.RegionSize > offset_into_region );
-            auto const in_this_view{ std::min<std::size_t>( remaining, info.RegionSize - offset_into_region ) };
-            // query_vm() cannot fail for an address inside a live mapping (it
-            // asserts) but it is not worth risking a non-terminating loop in a
-            // durability primitive should that ever stop holding.
-            if ( !in_this_view ) [[ unlikely ]]
-                return false;
-            if ( !flush_view( p, in_this_view ) ) [[ unlikely ]]
-                return false;
-            p         += in_this_view;
-            remaining -= in_this_view;
-        }
-        return true;
-    }
-
     [[ nodiscard ]] bool flush_view_of_file( std::byte * const address, std::size_t const size ) noexcept
     {
         // https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwflushvirtualmemory
@@ -274,7 +230,7 @@ namespace
 
 void flush_async( mapped_span const range ) noexcept
 {
-    if ( !flush_per_view( range, &flush_view_of_file ) ) [[ unlikely ]]
+    if ( !detail::for_each_view( range.data(), range.size(), &flush_view_of_file ) ) [[ unlikely ]]
     {
 #   ifndef NDEBUG //...mrmlj...catching ghosts
         //std::fputs( err::make_exception( err::last_win32_error{} ).what(), stderr );
@@ -288,9 +244,9 @@ fallible_result<void> flush_blocking( mapped_span const range, file_handle::cons
     if ( flush_observer ) [[ unlikely ]] flush_observer( range, source_file );
     if ( flush_force_failure ) [[ unlikely ]] { ::SetLastError( ERROR_DISK_FULL ); return error{}; }
 #endif
-    // Per-view (see flush_per_view() above): a single FlushViewOfFile() call
+    // Per view (see detail::for_each_view()): a single FlushViewOfFile() call
     // cannot span a mapping that has been grown in place.
-    if ( !flush_per_view( range, &flush_view_of_file ) ) [[ unlikely ]]
+    if ( !detail::for_each_view( range.data(), range.size(), &flush_view_of_file ) ) [[ unlikely ]]
         return error{};
     return flush_blocking( source_file );
 }

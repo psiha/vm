@@ -25,6 +25,8 @@
 #include <psi/vm/align.hpp>
 #include <psi/vm/handles/handle.hpp>
 
+#include "../../mapped_view/view_report.hpp"
+
 #include <boost/assert.hpp>
 
 #ifdef __APPLE__
@@ -324,6 +326,7 @@ bool mem_mapping::grow_privately( std::size_t const target_size )
     auto const mapped_end{ align_up( size       , std::size_t{ page_size } ) };
     auto const target_end{ align_up( target_size, std::size_t{ page_size } ) };
     BOOST_ASSUME( target_size > size );
+    detail::growth_report const report{ view_, target_size };
     BOOST_ASSUME( object_extent_ <= mapped_end );
     // What is already mapped past the view's end - its last page - reads as
     // zero once it is part of the view, as fresh growth does. Where that is

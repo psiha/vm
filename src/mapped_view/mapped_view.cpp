@@ -12,6 +12,7 @@
 ////////////////////////////////////////////////////////////////////////////////
 //------------------------------------------------------------------------------
 #include "mapped_view.win32.hpp"
+#include "view_report.hpp"
 #include "../allocation/expand_darwin.hpp"
 #include "../allocation/expand_linux.hpp"
 #include "../allocation/expand_win32.hpp"
@@ -221,6 +222,8 @@ basic_mapped_view<read_only>::expand( std::size_t const target_size, mapping & o
     auto const current_address    { const_cast<std::byte *>( this->data() ) };
     auto const current_size       {                          this->size()   };
     auto const kernel_current_size{ align_up( current_size, reserve_granularity ) };
+
+    detail::growth_report const report{ *this, target_size };
 
     // Fast path: requested size fits within the already-reserved region.
     if ( kernel_current_size >= target_size ) [[ likely ]]
@@ -464,6 +467,8 @@ reserving_basic_mapped_view<read_only>::expand( std::size_t const target_size, m
 {
     BOOST_ASSERT_MSG( reservation_size_, "expand() on an unmapped reserving view" );
 
+    detail::growth_report const report{ *this, target_size };
+
     // Fast path: already backed by mapping pages - just widen the span.
     if ( target_size <= kernel_mapped_size_ ) [[ likely ]]
     {
@@ -530,6 +535,8 @@ void reserving_basic_mapped_view<read_only>::do_unmap() noexcept
         vm::unmap( { base(), kernel_mapped_size_ }, reservation_size_ - kernel_mapped_size_ );
     }
 #else // POSIX
+    if ( kernel_mapped_size_ )
+        detail::report_unmapped( { base(), kernel_mapped_size_ } );
     BOOST_VERIFY( ::munmap( base(), reservation_size_ ) == 0 );
 #endif // platform
 }
@@ -552,6 +559,8 @@ extendable_basic_mapped_view<read_only>::expand( std::size_t const target_size, 
     auto const current_address    { const_cast<std::byte *>( this->data() ) };
     auto const current_size       {                          this->size()   };
     auto const kernel_current_size{ align_up( current_size, reserve_granularity ) };
+
+    detail::growth_report const report{ *this, target_size };
 
     if ( kernel_current_size >= target_size ) [[ likely ]]
     {

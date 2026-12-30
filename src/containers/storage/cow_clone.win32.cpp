@@ -24,6 +24,7 @@
 #include <psi/vm/mappable_objects/file/handle.hpp>
 
 #include "../../allocation/expand_win32.hpp"
+#include "../../mapped_view/view_report.hpp"
 
 #include <psi/build/attributes.hpp>
 
@@ -126,6 +127,7 @@ bool mem_mapping::grow_privately( std::size_t const target_size )
     // last whole allocation granule of the tail past it
     auto const mapped_end{ ( size > object_extent_ ) ? align_up( size, std::size_t{ reserve_granularity } ) : object_extent_ };
     BOOST_ASSUME( target_size > size );
+    detail::growth_report const report{ view_, target_size };
     // What is already mapped past the view's end (views are mapped in whole
     // allocation granules) reads as zero once it is part of the view, as
     // fresh growth does. Where that is the section's this also makes it the

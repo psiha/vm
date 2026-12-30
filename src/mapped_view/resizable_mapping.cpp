@@ -20,6 +20,8 @@
 
 #include <boost/assert.hpp>
 
+#include "view_report.hpp"
+
 #ifdef __linux__
 #   include <fcntl.h> // sync_file_range
 #endif
@@ -120,6 +122,7 @@ fallible_result<void> resizable_mapping::shrink( size_type const view_size, size
     // view of it is mapped. An empty view is unmapped everywhere: it has no
     // address for expand() to grow from.
     auto const remap{ !mapping::views_downsizeable && ( resize || ( view_size != mapped_size() ) ) };
+    detail::growth_report const report{ view_, remap && view_size };
     if ( remap || !view_size )
         view_.unmap();
     else

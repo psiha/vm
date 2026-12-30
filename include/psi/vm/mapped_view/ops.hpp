@@ -16,6 +16,8 @@
 #include <psi/vm/error/error.hpp>
 #include <psi/vm/mappable_objects/file/handle.hpp>
 #include <psi/vm/span.hpp>
+
+#include <cstdint>
 //------------------------------------------------------------------------------
 namespace psi::vm
 {
@@ -34,6 +36,32 @@ inline void (*flush_observer)( mapped_span range, file_handle::const_reference s
 // ENOSPC/EIO would take. Deliberately not thread_local: tests using this are
 // expected to be single-threaded for the duration they set it.
 inline bool flush_force_failure = false;
+
+// Test-only observation seam for a test that protects the pages of a view (so
+// that a store into them faults) or keeps copies of them: it is called for what
+// moves a view, gives it pages or takes pages from it, since none of these is a
+// store that could fault. What the owner of a view calls itself reports
+// nothing: map(), release(), discard(), release_pages() and punch_hole(). Set
+// it while no other thread changes a view.
+enum struct view_event : std::uint8_t
+{
+    // The view `range` is about to grow or to move (empty: nothing is mapped
+    // yet). Linux cannot grow a range of mixed protection: make it uniform. A
+    // copy-on-write clone also stores into its last page: leave it writable.
+    growing,
+    // The view is `range` now, or still the old one if that failed. Follows
+    // `growing` on the same thread. The new pages, and all pages of a view that
+    // was mapped anew, have the protection of the mapping, but those that Linux
+    // adds with mremap() have that of the old pages.
+    grew,
+    // The view loses `range`, all of it or its end. Comes between the two above
+    // when the view moves to a new mapping. A resizable_mapping that shrinks on
+    // Windows moves, because a view cannot be cut short there. The end of a
+    // mapped_view that shrinks there stays mapped, but its contents are
+    // discarded, for which its pages have to be writable.
+    unmapped
+};
+inline void (*view_observer)( view_event, read_only_mapped_span range ) noexcept = nullptr;
 #endif
 
 // Why this can fail at all (it is not a purely theoretical concern):

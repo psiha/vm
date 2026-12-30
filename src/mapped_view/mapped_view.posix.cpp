@@ -12,6 +12,7 @@
 ////////////////////////////////////////////////////////////////////////////////
 //------------------------------------------------------------------------------
 #include "../allocation/expand_linux.hpp" // place_file_view_at_offset_phase
+#include "view_report.hpp"
 
 #include <psi/vm/align.hpp>
 #include <psi/vm/detail/posix.hpp>
@@ -130,6 +131,7 @@ void unmap( mapped_span const view )
     // EINVAL.
     if ( !view.empty() )
     {
+        detail::report_unmapped( view );
 #   ifdef __EMSCRIPTEN__
         (void)::munmap( view.data(), view.size() );
 #   else
