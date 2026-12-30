@@ -944,7 +944,7 @@ protected: // 'other'
         // w/o preallocation a saved hdr reference could get invalidated
         auto const begin{ can_preallocate ? hdr().free_list_ : slot_of( new_node<leaf_node>() ) };
         // (preallocated leaves are not taken from the free list until the end)
-        detail::on_failure const give_back{ [ this, begin ]() noexcept { if constexpr ( !can_preallocate ) this->free_chain( begin ); } };
+        detail::on_failure const give_back{ [ & ]() noexcept { if constexpr ( !can_preallocate ) this->free_chain( begin ); } };
 
         auto      leaf_slot{ begin };
         auto      p_keys   { keys.begin() };
