@@ -79,6 +79,7 @@ void mem_mapping::close() noexcept
     resizable_mapping::close();
     live_size_     = 0;
     object_extent_ = 0;
+    ready_size_    = 0;
 #if PSI_VM_HUGE_PAGE_MAX_COVERAGE && defined( __linux__ ) && !defined( __ANDROID__ )
     huge_pages_    = false;
 #endif
@@ -176,6 +177,7 @@ void mem_mapping::move_into_memory( std::size_t const mapped_size )
     }
     std::memcpy( view_.data(), file_view.data(), carried_size );
     object_extent_ = 0;
+    ready_size_    = 0;
 }
 
 [[ gnu::noinline ]]
@@ -207,9 +209,14 @@ void * mem_mapping::expand_capacity( std::size_t target_capacity )
         move_into_memory( mapped_size() );
     }
     // Exact-size expansion only. Geometric growth is the vector's responsibility.
-    auto const current_fc_capacity{ storage_size() };
-    if ( current_fc_capacity < target_capacity ) [[ unlikely ]]
-        set_size( mapping_, file_length_for( target_capacity ) );
+    // A file with storage_allocation::up_front gets longer when it gets the
+    // storage (see allocate_storage_to()): until then the view is longer.
+    if ( !mapping_.allocates_up_front() )
+    {
+        auto const current_fc_capacity{ storage_size() };
+        if ( current_fc_capacity < target_capacity ) [[ unlikely ]]
+            set_size( mapping_, file_length_for( target_capacity ) );
+    }
 #if PSI_VM_HUGE_PAGE_MAX_COVERAGE && defined( __linux__ ) && !defined( __ANDROID__ )
     auto const populated_size{ mapped_size() };
     auto * const data{ expand_view( target_capacity ) };
@@ -225,15 +232,86 @@ void * mem_mapping::expand_capacity( std::size_t target_capacity )
 
 void * mem_mapping::expand_view( std::size_t const target_size )
 {
-    BOOST_ASSERT( get_size( mapping_ ) >= target_size );
+    BOOST_ASSERT( ( get_size( mapping_ ) >= target_size ) || mapping_.allocates_up_front() );
     view_.expand( target_size, mapping_ );
     return attached_data();
+}
+
+[[ gnu::noinline ]]
+void mem_mapping::make_ready_for( size_type const data_size, size_type const capacity, header_info::align_t const data_alignment )
+{
+    auto const up_front{ has_attached_storage() && mapping_.allocates_up_front() };
+    if ( up_front )
+    {
+        // Before the capacity, which can move the data.
+        auto const data_offset{ get_sizes().data_offset };
+        if ( data_offset + data_size > object_extent_ )
+            allocate_storage_to( data_offset + data_size, data_offset + capacity );
+    }
+    if ( capacity > vm_capacity() )
+        reserve( capacity, data_alignment );
+    ready_size_ = up_front ? std::min( attached_vm_capacity(), object_extent_ - get_sizes().data_offset ) : attached_vm_capacity();
+}
+
+PSI_COLD
+void mem_mapping::allocate_storage_to( size_type const storage_end, size_type const storage_capacity )
+{
+    // Ahead of the length, by a share of it: a call costs as much as storing
+    // hundreds of KiB (ext4), and what is ahead is disk space not in use.
+    auto const step  { std::clamp( storage_end / 8, size_type{ 64 } << 10, size_type{ 1 } << 20 ) };
+    auto const file  { mapping_.underlying_file() };
+    auto       target{ file_length_for( std::min( storage_end + step, storage_capacity ) ) };
+    if ( !allocate_storage( file, object_extent_, target )() ) [[ unlikely ]]
+    {
+        // the disk can have room for what is needed
+        target = file_length_for( storage_end );
+        allocate_storage( file, object_extent_, target ); // throws on failure
+    }
+    object_extent_ = target;
+}
+
+err::result_or_error<void, error> mem_mapping::allocate_holes_to( size_type const storage_end ) noexcept
+{
+    auto const allocated{ allocate_holes( mapping_.underlying_file(), storage_end )() };
+    if ( !allocated ) [[ unlikely ]]
+        return allocated.error();
+    object_extent_ = storage_end;
+    return err::success;
+}
+
+bool mem_mapping::punch_hole( std::uint64_t const offset, std::uint64_t const length ) noexcept
+{
+    if ( !file_backed() )
+        return false;
+    // What had its storage ahead of the length can be a hole now.
+    ready_size_ = 0;
+    if ( mapping_.allocates_up_front() )
+        object_extent_ = std::min( object_extent_, std::max( static_cast<size_type>( offset ), client_to_storage_size( live_size_ ) ) );
+    return vm::punch_hole( mapping_.underlying_file(), offset, length );
+}
+
+bool mem_mapping::make_sparse() noexcept
+{
+    if ( !file_backed() )
+        return false;
+    if ( mapping_.allocates_up_front() )
+    {
+        // From here on the file is as long as the view (see expand_capacity()).
+        if ( auto const length{ file_length_for( mapped_size() ) }; length > storage_size() )
+        {
+            if ( !set_size( mapping_, length )() )
+                return false;
+        }
+        mapping_.set_storage_allocation( storage_allocation::on_write );
+    }
+    return vm::make_sparse( mapping_.underlying_file() );
 }
 
 [[ gnu::noinline ]]
 void * mem_mapping::shrink_to_slow( std::size_t const target_size ) noexcept( mapping::views_downsizeable )
 {
     auto const storage_size{ client_to_storage_size( target_size ) };
+    ready_size_ = 0;
     // A private view never resizes what it views (see move_into_memory()).
     if ( views_privately() ) [[ unlikely ]]
     {
@@ -260,6 +338,8 @@ void * mem_mapping::shrink_to_slow( std::size_t const target_size ) noexcept( ma
 #else
     auto const resize_file    { new_file_length < current_file_length };
 #endif
+    if ( resize_file )
+        object_extent_ = std::min( object_extent_, new_file_length );
     // A file that cannot get shorter keeps its length, as it does while it has
     // users: Windows refuses while any process still maps a view of it. The
     // pages past the storage size stay as slack for a later shrink_to_fit().
@@ -275,6 +355,7 @@ void * mem_mapping::shrink_to_slow( std::size_t const target_size ) noexcept( ma
 
 void mem_mapping::shrink_mapped_size_to( std::size_t const target_size ) noexcept( mapping::views_downsizeable )
 {
+    ready_size_ = 0;
     resizable_mapping::shrink( target_size, keep_object_size ); // throws on failure
 }
 
@@ -408,8 +489,9 @@ mem_mapping::unpack( header_info const hdr_info ) noexcept
 
 PSI_COLD
 err::result_or_error<void, error>
-mem_mapping::map_file( file_handle file, flags::named_object_construction_policy const policy, header_info const hdr_info, size_check const check ) noexcept
+mem_mapping::map_file( file_handle file, flags::named_object_construction_policy const policy, header_info const hdr_info, size_check const check, storage_allocation const allocation ) noexcept
 {
+    ready_size_ = 0;
     if ( !file )
         return error{};
     BOOST_ASSERT_MSG( get_size( file ) <= std::numeric_limits<std::size_t>::max(), "Pagging file larger than address space!?" );
@@ -434,7 +516,7 @@ mem_mapping::map_file( file_handle file, flags::named_object_construction_policy
         mapping_size = total_hdr_size;
         if constexpr ( !mapping::create_mapping_can_set_source_size )
         {
-            auto sz{ set_size( file, mapping_size )() };
+            auto sz{ ( ( allocation == storage_allocation::up_front ) ? extend_allocated( file, 0, mapping_size ) : set_size( file, mapping_size ) )() };
             if ( !sz ) [[ unlikely ]]
                 return sz.error();
         }
@@ -454,6 +536,10 @@ mem_mapping::map_file( file_handle file, flags::named_object_construction_policy
     auto map_rslt{ map( std::move( file ), mapping_size ) };
     if ( map_rslt )
     {
+        // Detach WITHOUT publishing: close() would write live_size_ into the
+        // header.
+        auto const detach{ [ this ]() noexcept { unmap(); mapping_.close(); } };
+        mapping_.set_storage_allocation( allocation );
         auto & on_disk_sizes{ get_sizes() };
         if ( created_file )
         {
@@ -495,14 +581,12 @@ mem_mapping::map_file( file_handle file, flags::named_object_construction_policy
             ) [[ unlikely ]]
             {
                 // Corrupted file: bogus or unexpected on-disk header.
-                // Detach WITHOUT publishing: close() would write live_size_
-                // into the very header just declared corrupt, quietly
-                // repairing it and hiding the corruption from the next open
-                // (and from any consistency checker running over the file).
-                // Nothing here has been validated, so there is no length
-                // worth persisting - only resources worth releasing.
-                unmap();
-                mapping_.close();
+                // Publishing a length would quietly repair the very header
+                // just declared corrupt, hiding the corruption from the next
+                // open (and from any consistency checker running over the
+                // file). Nothing here has been validated, so there is no
+                // length worth persisting - only resources worth releasing.
+                detach();
                 return error{ error::invalid_data };
             }
         }
@@ -511,8 +595,17 @@ mem_mapping::map_file( file_handle file, flags::named_object_construction_policy
         // published - which, after an abnormal termination, is the last
         // committed extent rather than an in-flight cursor. A relaxed open
         // takes no more than the file holds.
-        auto const held{ mapping_size - on_disk_sizes.data_offset };
-        live_size_ = std::min( on_disk_sizes.data_size, held );
+        auto const held     { mapping_size - on_disk_sizes.data_offset };
+        auto const live_size{ std::min( on_disk_sizes.data_size, held ) };
+        if ( allocation == storage_allocation::up_front )
+        {
+            if ( auto const allocated{ allocate_holes_to( on_disk_sizes.data_offset + live_size ) }; !allocated ) [[ unlikely ]]
+            {
+                detach();
+                return allocated.error();
+            }
+        }
+        live_size_ = live_size;
     }
     return map_rslt.propagate();
 }
@@ -521,9 +614,14 @@ PSI_COLD
 err::result_or_error<void, error> mem_mapping::set_committed_size( size_type const length ) noexcept
 {
     BOOST_ASSERT( has_attached_storage() );
-    // The view maps the whole file: what it holds past the data offset.
-    if ( length > attached_vm_capacity() ) [[ unlikely ]]
+    // What the file holds past the data offset, and the view shows.
+    if ( length > std::min( attached_vm_capacity(), fs_capacity() ) ) [[ unlikely ]]
         return error{ error::invalid_data };
+    if ( auto const storage_end{ client_to_storage_size( length ) }; mapping_.allocates_up_front() && ( storage_end > object_extent_ ) )
+    {
+        if ( auto const allocated{ allocate_holes_to( storage_end ) }; !allocated ) [[ unlikely ]]
+            return allocated.error();
+    }
     live_size_ = length;
     publish_size();
     return err::success;
@@ -531,6 +629,7 @@ err::result_or_error<void, error> mem_mapping::set_committed_size( size_type con
 PSI_COLD
 err::result_or_error<void, error> mem_mapping::map_memory( size_type const data_size, header_info const hdr_info, huge_pages const huge ) noexcept
 {
+    ready_size_ = 0;
     auto hdr{ unpack( hdr_info ) };
     auto map_success{ map( {}, memory_storage_size( hdr.total_hdr_size() + data_size, huge ) ) };
     if ( !map_success )
@@ -549,6 +648,7 @@ err::result_or_error<void, error> mem_mapping::map_memory( size_type const data_
 PSI_COLD
 err::result_or_error<void, error> mem_mapping::map_cow_memory( size_type const data_size, header_info const hdr_info, huge_pages const huge ) noexcept
 {
+    ready_size_ = 0;
 #ifdef __linux__
     // On Linux, create a memfd-backed mapping so that future COW copies (via
     // the copy constructor) are zero-copy: dup(fd) + MAP_PRIVATE, instead of

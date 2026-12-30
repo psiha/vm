@@ -34,13 +34,6 @@ namespace psi::vm
 {
 //------------------------------------------------------------------------------
 
-//! When the filesystem allocates storage for the bytes a file grows by.
-enum class storage_allocation : bool
-{
-    on_write, //!< when they are written back: growth is cheap, but a store into the view raises SIGBUS (POSIX) when the disk is full
-    up_front  //!< in the growth itself, which then fails when the disk is full (see extend_allocated())
-};
-
 ////////////////////////////////////////////////////////////////////////////////
 ///
 /// \class resizable_mapping
@@ -71,9 +64,9 @@ public:
     constexpr resizable_mapping() = default;
 
     //! Opens the file, or creates an empty one.
-    fallible_result<void> open( auto const * const file_name ) noexcept { return open( create_file( file_name, create_rw_file_flags() ) ); }
+    fallible_result<void> open( auto const * const file_name, storage_allocation const allocation = storage_allocation::on_write ) noexcept { return open( create_file( file_name, create_rw_file_flags() ), allocation ); }
     //! Takes over a file that is open for reading and writing.
-    fallible_result<void> open( file_handle && ) noexcept;
+    fallible_result<void> open( file_handle &&              , storage_allocation                  = storage_allocation::on_write ) noexcept;
 
     [[ nodiscard, gnu::pure ]] explicit operator bool() const noexcept { return mapping_ || mapping_.is_file_based(); }
 
@@ -93,7 +86,7 @@ public:
     //! Grows the object and the view to target_size bytes; the new ones read
     //! as zeros. After a failure both have the length they had, unless that
     //! cannot be restored either: the file is then longer than mapped_size().
-    fallible_result<void> expand( size_type target_size, storage_allocation = storage_allocation::on_write ) noexcept;
+    fallible_result<void> expand( size_type target_size ) noexcept;
 
     //! Shrinks the object and the view to target_size bytes, any number of
     //! them. A failure can leave the object longer than the view, and on

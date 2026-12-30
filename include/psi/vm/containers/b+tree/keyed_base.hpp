@@ -478,13 +478,41 @@ protected: // split_to_insert and its helpers
         return std::make_pair( key_to_propagate, static_cast<node_size_type>( insert_pos + 1 ) );
     }
 
+    // The inner nodes that giving `parent` so many more children opens, there
+    // and on the levels above it: a node takes children up to its maximum, the
+    // rest go to new nodes, which are new children of the level above. A null
+    // parent stands for the level a new root would open.
+    [[ gnu::pure ]]
+    node_slot::value_type inner_nodes_opened_by( node_slot parent, node_slot::value_type new_children ) const noexcept
+    {
+        node_slot::value_type opened{ 0 };
+        while ( new_children )
+        {
+            node_slot::value_type const present{ parent ? inner( parent ).num_chldrn() : 1U };
+            node_slot::value_type const room   { inner_node::max_children - present };
+            opened      += !parent;
+            new_children = ( new_children > room ) ? divide_up( new_children - room, inner_node::max_children ) : 0;
+            opened      += new_children;
+            parent       = parent ? inner( parent ).parent : node_slot{};
+        }
+        return opened;
+    }
+
     template <typename N>
-    insert_pos_t split_to_insert( N & node_to_split, node_size_type const insert_pos, key_rv_arg value, node_slot const key_right_child )
+    insert_pos_t split_to_insert( N & full_node, node_size_type const insert_pos, key_rv_arg value, node_slot const key_right_child )
     {
         auto const max{ N::max_values };
         auto const mid{ N::min_values };
-        BOOST_ASSUME( node_to_split.num_vals == max );
-        auto [split_slot, new_slot]{ bptree_base::new_spillover_node_for( node_to_split ) };
+        BOOST_ASSUME( full_node.num_vals == max );
+        auto const full_slot{ slot_of( full_node ) };
+        if constexpr ( std::is_same_v<N, leaf_node> )
+        {
+            // The split goes on to the full ancestors: gets the nodes for all of
+            // it, so that a pool that cannot grow leaves the tree as it was.
+            if ( auto const opened{ inner_nodes_opened_by( full_node.parent, 1 ) } ) [[ unlikely ]]
+                bptree_base::ensure_free_nodes( 1 + opened ); // may relocate the pool
+        }
+        auto [split_slot, new_slot]{ bptree_base::new_spillover_node_for( node<N>( full_slot ) ) };
         auto p_node    { &node<N>( split_slot ) };
         auto p_new_node{ &node<N>(  new_slot ) };
         BOOST_ASSUME( p_node->num_vals == max );
@@ -914,10 +942,13 @@ protected: // 'other'
             //bptree_base::reserve_additional( 42 ); // ? assume big(ger) data
         }
         // w/o preallocation a saved hdr reference could get invalidated
-        auto const begin    { can_preallocate ? hdr().free_list_ : slot_of( new_node<leaf_node>() ) };
-        auto       leaf_slot{ begin };
-        auto       p_keys{ keys.begin() };
-        size_type  count{ 0 };
+        auto const begin{ can_preallocate ? hdr().free_list_ : slot_of( new_node<leaf_node>() ) };
+        // (preallocated leaves are not taken from the free list until the end)
+        detail::on_failure const give_back{ [ this, begin ]() noexcept { if constexpr ( !can_preallocate ) this->free_chain( begin ); } };
+
+        auto      leaf_slot{ begin };
+        auto      p_keys   { keys.begin() };
+        size_type count    { 0 };
         for ( ;; )
         {
             auto & leaf{ this->leaf( leaf_slot ) };

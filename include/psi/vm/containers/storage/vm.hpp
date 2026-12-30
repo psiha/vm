@@ -351,7 +351,8 @@ public:
     //! Call it right after map_file(), before the container grows. A no-op
     //! that reports success on POSIX, where extensions are holes anyway; false
     //! for memory-backed storage and on filesystems without sparse files.
-    bool make_sparse() noexcept { return file_backed() && vm::make_sparse( mapping_.underlying_file() ); }
+    //! Ends storage_allocation::up_front.
+    bool make_sparse() noexcept;
 
 #if PSI_VM_FILE_USERS
     //! For a file that other processes map (see
@@ -372,18 +373,31 @@ public:
     //! filesystem blocks are freed, partial ones at the edges are zeroed. On
     //! Windows space is given back only if make_sparse() was called before the
     //! file was filled. False for memory-backed storage and on filesystems
-    //! without support (the contents are then unchanged).
-    bool punch_hole( std::uint64_t const offset, std::uint64_t const length ) noexcept { return file_backed() && vm::punch_hole( mapping_.underlying_file(), offset, length ); }
+    //! without support (the contents are then unchanged). A later store into a
+    //! hole below size() needs disk space again, with
+    //! storage_allocation::up_front too.
+    bool punch_hole( std::uint64_t offset, std::uint64_t length ) noexcept;
 
+    //! With storage_allocation::up_front a full disk is an error of map_file()
+    //! or of the growth of size(), which throws and leaves the contents as they
+    //! were: the bytes up to size() have their disk space before anything is
+    //! stored there. The space is allocated ahead of size() in steps, never
+    //! past the capacity, so most growth into the capacity makes no system
+    //! call. Capacity itself is address space only: the file gets longer with
+    //! its storage, and what lies past size() must not be touched (on Windows
+    //! the file is as long as the capacity, and has the storage for it unless
+    //! it is sparse).
+    //! It is a property of the file's own storage: a COW clone grows in memory.
     err::fallible_result<void, error>
-    map_file( auto const * const file_name, flags::named_object_construction_policy const policy, header_info const hdr_info, size_check const check = size_check::strict ) noexcept
+    map_file( auto const * const file_name, flags::named_object_construction_policy const policy, header_info const hdr_info, size_check const check = size_check::strict, storage_allocation const allocation = storage_allocation::on_write ) noexcept
     {
         return map_file
         (
             create_file( file_name, create_rw_file_flags( policy ) ),
             policy,
             hdr_info,
-            check
+            check,
+            allocation
         );
     }
 
@@ -394,7 +408,8 @@ public:
     //! claim more than the file holds, or more than the caller committed).
     //! It can grow the length up to what the file holds; the bytes it exposes
     //! are the file's, left as they are. A length past that fails with
-    //! invalid_data and changes nothing.
+    //! invalid_data and changes nothing, as does a full disk
+    //! (storage_allocation::up_front: the bytes can be holes).
     err::result_or_error<void, error> set_committed_size( size_type length ) noexcept;
 
     // With huge_pages::yes, storage that spans at least one PMD (2 MiB with
@@ -520,7 +535,7 @@ protected:
     // template (char type) independent portion of map_file
     PSI_COLD
     err::result_or_error<void, error>
-    map_file( file_handle file, flags::named_object_construction_policy, header_info, size_check = size_check::strict ) noexcept;
+    map_file( file_handle file, flags::named_object_construction_policy, header_info, size_check = size_check::strict, storage_allocation = storage_allocation::on_write ) noexcept;
 
     void swap( mem_mapping & other ) noexcept { std::swap( *this, other ); }
 
@@ -536,9 +551,12 @@ protected:
     {
         if ( byte_target > size() ) [[ likely ]]
         {
-            auto const byte_cap{ vm_capacity() }; // zero while unattached: reserve() attaches
-            if ( byte_target > byte_cap ) [[ unlikely ]]
-                reserve( static_cast<bool>( G ) ? G( byte_target, byte_cap ) : byte_target, data_alignment );
+            if ( byte_target > ready_size_ ) [[ unlikely ]]
+            {
+                auto const byte_cap{ vm_capacity() }; // zero while unattached: reserve() attaches
+                make_ready_for( byte_target, ( byte_target <= byte_cap ) ? byte_cap : static_cast<bool>( G ) ? G( byte_target, byte_cap ) : byte_target, data_alignment );
+            }
+            BOOST_ASSERT( byte_target <= attached_vm_capacity() );
             live_size() = byte_target;
             return attached_data();
         }
@@ -558,9 +576,11 @@ protected:
         return size() != vm_capacity();
     }
 
-    void grow_into_available_capacity_by( size_type const sz_delta ) noexcept
+    void grow_into_available_capacity_by( size_type const sz_delta )
     {
         BOOST_ASSERT_MSG( sz_delta <= ( vm_capacity() - size() ), "Out of preallocated space" );
+        if ( size() + sz_delta > ready_size_ ) [[ unlikely ]]
+            make_ready_for( size() + sz_delta, vm_capacity(), header_info::minimal_data_alignment );
         live_size() += sz_delta;
     }
 
@@ -583,6 +603,14 @@ private:
     [[ nodiscard, gnu::pure ]] size_type & persisted_size() noexcept { return get_sizes().data_size; }
 
     void * expand_capacity( size_type target_storage_capacity );
+
+    //! Before the length grows to data_size: gets the capacity (the one that is
+    //! there, or a larger one) and, with storage_allocation::up_front, the disk
+    //! space. Throws when either is refused; the data is then where it was.
+    void make_ready_for( size_type data_size, size_type capacity, header_info::align_t data_alignment );
+    void allocate_storage_to( size_type storage_end, size_type storage_capacity );
+    //! For bytes that the file holds already, which stay what they are.
+    err::result_or_error<void, error> allocate_holes_to( size_type storage_end ) noexcept;
 
     //! Whether this is a private (copy-on-write) view of a mappable object
     //! (file, memfd or section), i.e. a COW clone: the object is shared with
@@ -654,7 +682,14 @@ private:
     // starts at the object's offset 0 (the storage header, which get_sizes()
     // reads from the view's start, lives there), and it only ever grows or
     // shrinks at its end, or moves whole - never at its front.
+    // Files with storage_allocation::up_front: how much of the file, from its
+    // start, has its disk space - at least the header and the live length.
     size_type              object_extent_{ 0 };
+    // The length may grow up to here without anything else to do: there is the
+    // capacity for it and, with storage_allocation::up_front, the disk space.
+    // Zero (after a move as well) when not known: the next growth finds out.
+    // Whatever takes capacity or disk space away resets it.
+    live_length            ready_size_;
 #if PSI_VM_HUGE_PAGE_MAX_COVERAGE && defined( __linux__ ) && !defined( __ANDROID__ )
     // map_memory()/map_cow_memory() were asked for huge pages (the advice
     // itself is a property of the kernel's VMA, which growth keeps).
@@ -724,10 +759,10 @@ public:
     vm_storage & operator=( vm_storage && ) = default;
 
     err::fallible_result<void, error>
-    map_file( auto const file, flags::named_object_construction_policy const policy, header_info const hdr_info = {}, size_check const check = size_check::strict ) noexcept
+    map_file( auto const file, flags::named_object_construction_policy const policy, header_info const hdr_info = {}, size_check const check = size_check::strict, storage_allocation const allocation = storage_allocation::on_write ) noexcept
     requires( does_not_hold_addresses<T> )
     {
-        auto mapped{ base::map_file( file, policy, hdr_info.with_final_alignment_for<T>(), check )() };
+        auto mapped{ base::map_file( file, policy, hdr_info.with_final_alignment_for<T>(), check, allocation )() };
         // What a relaxed open clamps to need not be whole elements.
         if ( check == size_check::relaxed )
             base::shrink_size_to( base::size() / sizeof( T ) * sizeof( T ) );
@@ -794,7 +829,7 @@ public:
 
     void storage_shrink_size_to( sz_t const new_size ) noexcept { base::shrink_size_to( to_byte_sz( new_size ) ); }
     void storage_dec_size() noexcept { storage_shrink_size_to( size() - 1 ); }
-    void storage_inc_size() noexcept { base::grow_into_available_capacity_by( sizeof( T ) ); }
+    void storage_inc_size() { base::grow_into_available_capacity_by( sizeof( T ) ); }
 
     void storage_free() noexcept {} // NO-OP: mem_mapping dtor closes the mapping cleanly
 

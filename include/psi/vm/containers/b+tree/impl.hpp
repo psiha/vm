@@ -303,11 +303,13 @@ protected: // pass-in-reg public function overloads/impls
         BOOST_ASSERT_MSG( ( pos_hint == begin() ) || gt( v, *std::prev( pos_hint ) ) || !unique, "Invalid insertion hint" );
 
         auto const [hint_slot, hint_slot_offset]{ pos_hint.base().pos() };
-        auto & hint_leaf{ leaf( hint_slot ) };
         if ( hint_slot_offset == 0 ) [[ unlikely ]] {
-            base::update_separator( hint_leaf, v );
+            // the separator must not change for an insertion that then fails
+            if ( auto const & full_leaf{ leaf( hint_slot ) }; base::full( full_leaf ) )
+                base::ensure_free_nodes( 1 + base::inner_nodes_opened_by( full_leaf.parent, 1 ) );
+            base::update_separator( leaf( hint_slot ), v );
         }
-        auto const insert_pos_next{ base::insert( hint_leaf, hint_slot_offset, static_cast<Key>( v ), {} ) };
+        auto const insert_pos_next{ base::insert( leaf( hint_slot ), hint_slot_offset, static_cast<Key>( v ), {} ) };
         ++this->hdr().size_;
         // the value landed at the hinted position, which now denotes the
         // inserted value rather than the one it was taken from - except for an
@@ -1089,13 +1091,13 @@ private:
         leaf_node const & source, node_size_type source_offset,
         leaf_node       & target, node_size_type target_offset,
         bool unique
-    ) noexcept;
+    );
     auto merge
     (
         Key const src_keys[], node_size_type input_length,
         leaf_node & target  , node_size_type target_offset,
         bool unique, bool dedup_source = false
-    ) noexcept;
+    );
 
     node_size_type merge_interleaved_values
     (
@@ -1406,7 +1408,7 @@ bp_tree_impl<Key, Comparator>::merge
     leaf_node const & source, node_size_type const source_offset,
     leaf_node       & target, node_size_type const target_offset,
     bool const unique
-) /*?*/noexcept
+)
 {
     verify( source );
     BOOST_ASSUME( source_offset < source.num_vals );
@@ -1422,7 +1424,7 @@ bp_tree_impl<Key, Comparator>::merge
     Key const src_keys[], node_size_type const input_length,
     leaf_node & target  , node_size_type const target_offset,
     bool const unique, bool const dedup_source
-) /*?*/noexcept
+)
 {
     BOOST_ASSUME( input_length > 0 );
     verify( target );
@@ -1682,8 +1684,12 @@ bp_tree_impl<Key, Comparator>::insert( typename base::bulk_copied_input input, b
         input.nodes.clear();
     }
 
+    auto const leaf_count{ static_cast<typename node_slot::value_type>( divide_up( total_size, leaf_node::max_values ) ) };
+
     if ( empty() )
     {
+        detail::on_failure const give_back{ [ & ]() noexcept { base::free_chain( begin_leaf ); } };
+        base::ensure_free_nodes( base::inner_nodes_opened_by( {}, leaf_count - 1 ) );
         base::bulk_insert_into_empty( begin_leaf, end_pos, total_size );
         BOOST_ASSUME( this->hdr().size_ == total_size );
         return total_size;
@@ -1697,6 +1703,12 @@ bp_tree_impl<Key, Comparator>::insert( typename base::bulk_copied_input input, b
     auto [tgt_leaf, tgt_leaf_next_pos]{ find_insertion_point( *p_new_keys, unique ) };
 
     size_type inserted{ 0 };
+    // Where the pool has to grow and cannot, the tree keeps what it has got.
+    detail::on_failure const stop_here{ [ & ]() noexcept
+    {
+        this->hdr().size_ += inserted;
+        base::free_chain( source_slot );
+    } };
     for ( ;; )
     {
         BOOST_ASSUME( source_slot_offset < src_leaf->num_vals );
@@ -1720,6 +1732,12 @@ bp_tree_impl<Key, Comparator>::insert( typename base::bulk_copied_input input, b
         {
             auto const so_far_consumed{ p_new_keys.absolute_offset() };
             BOOST_ASSUME( so_far_consumed < total_size );
+            // nothing past this can fail
+            auto const tgt_slot        { slot_of( *tgt_leaf ) };
+            auto const remaining_leaves{ static_cast<typename node_slot::value_type>( leaf_count - so_far_consumed / leaf_node::max_values ) };
+            base::ensure_free_nodes( base::inner_nodes_opened_by( tgt_leaf->parent, remaining_leaves ) );
+            tgt_leaf = &leaf( tgt_slot    );
+            src_leaf = &leaf( source_slot );
             // at this point we know that all the remaining items will in fact
             // be inserted (even for unique instances) since we are inserting
             // right of/after all the existing data/items - so precalculate the
@@ -1947,6 +1965,8 @@ bp_tree_impl<Key, Comparator>::insert_presorted_impl( std::span<Key const> const
 
     size_type inserted{ 0 };
     size_type input_offset{ 0 };
+    // Where the pool has to grow and cannot, the tree keeps what it has got.
+    detail::on_failure const stop_here{ [ & ]() noexcept { this->hdr().size_ += inserted; } };
     while ( input_offset < total_size )
     {
         // Skip duplicates for unique containers
@@ -1960,6 +1980,15 @@ bp_tree_impl<Key, Comparator>::insert_presorted_impl( std::span<Key const> const
         {
             // All remaining input goes after all existing data - use bulk append
             auto remaining_count{ total_size - input_offset };
+
+            // nothing past this can fail
+            if ( auto const room{ static_cast<node_size_type>( tgt_leaf->max_values - tgt_leaf->num_vals ) }; remaining_count > room )
+            {
+                auto const tgt_slot  { slot_of( *tgt_leaf ) };
+                auto const new_leaves{ static_cast<typename node_slot::value_type>( divide_up( remaining_count - room, leaf_node::max_values ) ) };
+                base::ensure_free_nodes( new_leaves + base::inner_nodes_opened_by( tgt_leaf->parent, new_leaves ) );
+                tgt_leaf = &leaf( tgt_slot );
+            }
 
             // First, fill up the current target leaf if there's space - all of
             // it, so a front gap is closed first
@@ -2171,6 +2200,12 @@ bp_tree_impl<Key, Comparator>::merge( bp_tree_impl const & other, bool const uni
     } };
 
     size_type inserted{ 0 };
+    // Where the pool has to grow and cannot, the tree keeps what it has got.
+    detail::on_failure const stop_here{ [ & ]() noexcept
+    {
+        this->hdr().size_ += inserted;
+        this->note_bulk_free( free_nodes_before );
+    } };
     for ( ;; )
     {
         if ( tgt_leaf_next_pos.exact_find ) [[ unlikely ]]
@@ -2188,6 +2223,12 @@ bp_tree_impl<Key, Comparator>::merge( bp_tree_impl const & other, bool const uni
         // simple bulk_append at the end of the rightmost leaf
         if ( ( tgt_leaf_next_pos.pos == tgt_leaf->num_vals ) && !tgt_leaf->right )
         {
+            // nothing past this can fail: as many nodes as the source has are
+            // enough for the copies of its leaves and the levels above them,
+            // but for one node a level
+            auto const target_slot{ slot_of( *tgt_leaf ) };
+            base::ensure_free_nodes( other.used_number_of_nodes() + std::max( this->hdr().depth_, other.hdr().depth_ ) + 1U );
+            tgt_leaf = &leaf( target_slot );
             // first fill up tgt_leaf (and handle when that's all that's left of
             // the input) - all of it, so a front gap is closed first
             if constexpr ( leaf_node::front_gap ) this->recentre( *tgt_leaf );

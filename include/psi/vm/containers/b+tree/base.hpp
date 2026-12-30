@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <atomic>
 #include <cstdint>
+#include <exception>
 #include <iterator>
 #include <limits>
 #include <span>
@@ -293,6 +294,23 @@ struct commit_options
     std::uint32_t nodes_per_chunk{ 4096 };
 }; // struct commit_options
 
+namespace detail
+{
+    //! Calls undo when an exception leaves the block it is declared in.
+    template <typename Undo>
+    class [[ nodiscard ]] on_failure
+    {
+    public:
+        explicit on_failure( Undo const & undo ) noexcept : undo_{ undo } {}
+        on_failure( on_failure const & ) = delete;
+        ~on_failure() noexcept { if ( std::uncaught_exceptions() > exceptions_before_ ) [[ unlikely ]] undo_(); }
+
+    private:
+        Undo const undo_;
+        int  const exceptions_before_{ std::uncaught_exceptions() };
+    };
+} // namespace detail
+
 ////////////////////////////////////////////////////////////////////////////////
 // \class bptree_base
 ////////////////////////////////////////////////////////////////////////////////
@@ -372,11 +390,14 @@ public:
     // sync_wait( bulk( schedule( sch ), n, f ) ) in its place.)  f is noexcept and
     // takes no locks; the chunks are disjoint node ranges whose bounds are
     // multiples of dirty_node_set::word_bits, so no word of the target's dirty set
-    // is shared between two chunks.  Both overloads are noexcept and allocate nothing.
-    void commit_to( bptree_base & target ) const noexcept;
+    // is shared between two chunks.
+    //
+    // The growth of the target's pool is all that can fail (it throws): it comes
+    // first, so both trees are then as they were.
+    void commit_to( bptree_base & target ) const;
 
     template <typename Scheduler>
-    void commit_to( bptree_base & target, Scheduler && scheduler, commit_options const options = {} ) const noexcept
+    void commit_to( bptree_base & target, Scheduler && scheduler, commit_options const options = {} ) const
     {
         auto const plan{ commit_begin( target ) };
         if ( !plan.proceed )
@@ -405,7 +426,10 @@ public:
 
     void clear() noexcept;
 
-    storage_result map_file  ( auto file, flags::named_object_construction_policy, header_info = {} ) noexcept;
+    // storage_allocation::up_front: see mem_mapping::map_file(). An insertion of
+    // one value that cannot grow the pool leaves the tree as it was; one of many
+    // values can leave some of them inserted (size() counts them).
+    storage_result map_file  ( auto file, flags::named_object_construction_policy, header_info = {}, storage_allocation = storage_allocation::on_write ) noexcept;
     // huge_pages::yes backs the node pool with transparent huge pages where
     // the kernel allows it (see mem_mapping::map_memory()). It pays where
     // descents are bound by page walks (keys compared in the node, a pool well
@@ -779,7 +803,7 @@ protected:
     // dirty nodes of [first, end) (writes only those nodes of the target and its
     // dirty bits of that range), and the release-set merge.
     struct commit_plan { bool proceed; node_slot::value_type node_count; };
-    [[ nodiscard ]] commit_plan commit_begin( bptree_base & target ) const noexcept;
+    [[ nodiscard ]] commit_plan commit_begin( bptree_base & target ) const;
     [[ nodiscard ]] std::uint32_t commit_dirty_count() const noexcept;
     void commit_copy_range( bptree_base & target, node_slot::value_type first, node_slot::value_type end ) const noexcept;
     void commit_finish( bptree_base & target ) const noexcept;
@@ -797,6 +821,11 @@ protected:
 
     void reserve_additional( node_slot::value_type additional_nodes );
     void reserve           ( node_slot::value_type new_capacity_in_number_of_nodes );
+    // At least so many free nodes: what follows a change of the tree must not
+    // have to grow the pool, which can fail. May relocate the pool.
+    void ensure_free_nodes ( node_slot::value_type const count ) { if ( hdr().free_node_count_ < count ) [[ unlikely ]] reserve_additional( count ); }
+    // Frees the leaves of a chain that is not a part of the tree.
+    void free_chain        ( node_slot first ) noexcept;
 
     [[ gnu::pure ]] header       & hdr()       noexcept;
     [[ gnu::pure ]] header const & hdr() const noexcept { return const_cast<bptree_base &>( *this ).hdr(); }
@@ -1187,9 +1216,9 @@ template <> // tell vm_vector it is safe to persist nodes
 inline bool constexpr does_not_hold_addresses<bptree_base::node_placeholder>{ true };
 
 bptree_base::storage_result
-bptree_base::map_file( auto const file, flags::named_object_construction_policy const policy, header_info const hdr_info ) noexcept
+bptree_base::map_file( auto const file, flags::named_object_construction_policy const policy, header_info const hdr_info, storage_allocation const allocation ) noexcept
 {
-    auto success{ nodes_.map_file( file, policy, hdr_info.add_header<header>() )() };
+    auto success{ nodes_.map_file( file, policy, hdr_info.add_header<header>(), size_check::strict, allocation )() };
     if ( success )
     {
         update_cached_pointers();

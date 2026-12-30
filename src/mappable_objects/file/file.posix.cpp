@@ -35,8 +35,17 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#if defined( __linux__ )
+#   include <linux/fiemap.h>
+#   include <linux/fs.h>
+#   include <sys/ioctl.h>
+#endif
+
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
+#include <new>
+#include <span>
 
 //------------------------------------------------------------------------------
 namespace psi::vm
@@ -127,12 +136,29 @@ namespace
 } // anonymous namespace
 
 #if __has_include( <unistd.h> )
+namespace
+{
+    // Returns 0 or the reason of a failure, which can leave a part of the range
+    // with storage, and the file longer than it was. The bytes that the file has
+    // in the range are what they were, or zeros.
+    [[ nodiscard ]] int allocate_range( file_handle::reference const file_handle, std::uint64_t const begin, std::uint64_t const end ) noexcept
+    {
+#   if !defined( __APPLE__ )
+        int code;
+        do { code = ::posix_fallocate( file_handle, static_cast<off_t>( begin ), static_cast<off_t>( end - begin ) ); } while ( code == EINTR );
+        if ( ( code != ENOTSUP ) && ( code != EINVAL ) ) [[ likely ]] // supported by the filesystem
+            return code;
+#   endif
+        return write_zeros( file_handle, begin, end ) ? 0 : errno;
+    }
+} // anonymous namespace
+
 err::fallible_result<void, error> extend_allocated( file_handle::reference const file_handle, std::uint64_t const current_size, std::uint64_t const desired_size ) noexcept
 {
     BOOST_ASSERT( get_size( file_handle ) == current_size );
     if ( desired_size <= current_size )
         return err::success;
-    int code;
+    int code{ 0 };
 #if defined( __APPLE__ )
     // The file can have storage past its end already, from the rounding of an
     // earlier call: only what is missing is asked for. F_PEOFPOSMODE counts
@@ -141,26 +167,83 @@ err::fallible_result<void, error> extend_allocated( file_handle::reference const
     if ( allocated < desired_size )
     {
         ::fstore_t request{ .fst_flags = F_ALLOCATEALL, .fst_posmode = F_PEOFPOSMODE, .fst_offset = 0, .fst_length = static_cast<off_t>( desired_size - std::max( current_size, allocated ) ), .fst_bytesalloc = 0 };
-        code = ( ::fcntl( file_handle, F_PREALLOCATE, &request ) == -1 ) ? errno : 0;
-    }
-    else
-    {
-        code = 0;
+        if ( ::fcntl( file_handle, F_PREALLOCATE, &request ) == -1 )
+            code = errno;
     }
     if ( code == 0 ) [[ likely ]]
         return set_size( file_handle, desired_size );
-#else
-    do { code = ::posix_fallocate( file_handle, static_cast<off_t>( current_size ), static_cast<off_t>( desired_size - current_size ) ); } while ( code == EINTR );
+    if ( ( code == ENOTSUP ) || ( code == EINVAL ) ) // not supported by the filesystem
+#endif
+        code = allocate_range( file_handle, current_size, desired_size );
     if ( code == 0 ) [[ likely ]]
         return err::success;
-#endif
-    if ( ( code == ENOTSUP ) || ( code == EINVAL ) ) // not supported by the filesystem
-    {
-        if ( write_zeros( file_handle, current_size, desired_size ) )
-            return err::success;
-        return error{};
-    }
+    set_size( file_handle, current_size ).ignore_failure();
     return error{ code };
+}
+
+err::fallible_result<void, error> allocate_storage( file_handle::reference const file_handle, std::uint64_t const begin, std::uint64_t const end ) noexcept
+{
+    auto const size   { get_size( file_handle ) };
+    auto const in_file{ std::min( end, size ) };
+    int        code   { ( begin < in_file ) ? allocate_range( file_handle, begin, in_file ) : 0 };
+    if ( code == 0 ) [[ likely ]]
+    {
+        auto const extended{ extend_allocated( file_handle, size, end )() };
+        if ( extended ) [[ likely ]]
+            return err::success;
+        code = extended.error().value;
+    }
+    punch_hole( file_handle, begin, end - begin );
+    return error{ code };
+}
+
+#if defined( __linux__ )
+namespace
+{
+    // Not posix_fallocate(): where the filesystem has no support it writes a
+    // zero into each block it read a zero from, and the file can be in use.
+    bool allocate( file_handle::reference const file_handle, std::uint64_t const begin, std::uint64_t const end ) noexcept
+    {
+        while ( ( begin < end ) && ( ::fallocate( file_handle, 0, static_cast<off_t>( begin ), static_cast<off_t>( end - begin ) ) != 0 ) )
+        {
+            if ( errno == EOPNOTSUPP )
+                break;
+            if ( errno != EINTR ) [[ unlikely ]]
+                return false;
+        }
+        return true;
+    }
+} // anonymous namespace
+#endif // __linux__
+
+err::fallible_result<void, error> allocate_holes( [[ maybe_unused ]] file_handle::reference const file_handle, [[ maybe_unused ]] std::uint64_t const end ) noexcept
+{
+#if defined( __linux__ )
+    // One hole after the other: for a range with storage and holes xfs needs
+    // free space of the length of all of it.
+    auto constexpr extents_at_once{ 64U };
+    alignas( ::fiemap ) std::byte buffer[ sizeof( ::fiemap ) + extents_at_once * sizeof( ::fiemap_extent ) ];
+    std::uint64_t begin{ 0 }; // of what may be a hole
+    while ( begin < end )
+    {
+        auto &     map  { *new ( buffer ) ::fiemap{ .fm_start = begin, .fm_length = end - begin, .fm_flags = 0, .fm_mapped_extents = 0, .fm_extent_count = extents_at_once, .fm_reserved = 0 } };
+        auto const known{ ::ioctl( file_handle, FS_IOC_FIEMAP, &map ) == 0 };
+        auto const count{ known ? map.fm_mapped_extents : 0U };
+        for ( auto const & extent : std::span{ map.fm_extents, count } )
+        {
+            if ( !allocate( file_handle, begin, extent.fe_logical ) ) [[ unlikely ]]
+                return error{};
+            begin = extent.fe_logical + extent.fe_length;
+        }
+        if ( count == 0 ) // nothing up to the end, or not a filesystem that tells
+        {
+            if ( !allocate( file_handle, begin, end ) ) [[ unlikely ]]
+                return error{};
+            break;
+        }
+    }
+#endif
+    return err::success;
 }
 #endif // POSIX impl level
 
