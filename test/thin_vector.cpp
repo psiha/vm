@@ -89,6 +89,23 @@ namespace
         }
     };
 
+    // The test sets by how much a block is larger than requested. The next block
+    // is exactly as large as requested.
+    struct uneven_bytes : crt_bytes
+    {
+        static constexpr std::size_t usable_size_difference{ 16 };
+        static inline    size_type   spare{ 0 };
+
+        template <std::uint8_t alignment>
+        [[ nodiscard ]] static pointer allocate( size_type const size )
+        {
+            spare = 0;
+            return crt_bytes::allocate<alignment>( size + 2 * usable_size_difference );
+        }
+        template <std::uint8_t alignment>
+        [[ nodiscard ]] static size_type size( const_pointer, size_type const requested ) noexcept { return requested + spare; }
+    };
+
     template <typename T, typename Header = no_header, typename Allocator = void, typename sz_t = std::uint32_t>
     using tested = vector<thin_storage<T, sz_t, Header, Allocator>, geometric_growth{}, true>;
 
@@ -583,6 +600,29 @@ TEST( thin_vector, a_tight_vector_keeps_its_block )
     check( tested<throwing, header_64_bits, crt_bytes>{} );
     check( tested<throwing>{} );
     check( heap_vector<throwing>{} );
+    EXPECT_EQ( throwing::alive, 0 );
+}
+
+TEST( thin_vector, elements_move_only_for_more_than_blocks_of_one_size_differ_by )
+{
+    {
+        tested<throwing, no_header, uneven_bytes> vec;
+        throwing::budget = 100'000;
+        for ( int i{ 0 }; i < 100; ++i )
+            vec.emplace_back( i );
+        auto const * const block{ vec.data() };
+
+        uneven_bytes::spare = uneven_bytes::usable_size_difference;
+        throwing::budget    = 100'000;
+        vec.shrink_to_fit();
+        EXPECT_EQ( vec.data(), block );
+        EXPECT_EQ( throwing::budget, 100'000 );
+
+        uneven_bytes::spare = 2 * uneven_bytes::usable_size_difference;
+        vec.shrink_to_fit();
+        EXPECT_NE( vec.data(), block );
+        EXPECT_EQ( throwing::budget, 100'000 - 100 );
+    }
     EXPECT_EQ( throwing::alive, 0 );
 }
 

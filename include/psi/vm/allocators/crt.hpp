@@ -114,6 +114,7 @@ struct crt_allocator
 #else
     static constexpr bool size_reports_usable_capacity{ true };
 #endif
+    static constexpr std::size_t usable_size_difference{ detail::malloc_usable_size_difference };
     // _expand works in-place for shrink, but only on non-aligned (regular malloc)
     // allocations. Callers with alignment > guaranteed_alignment must use shrink_to.
 // __has_feature is a Clang builtin; MSVC's (cl.exe) preprocessor errors on a bare

@@ -101,6 +101,8 @@ struct default_allocator
     static constexpr bool guaranteed_in_place_shrink            { false };
     static constexpr bool in_place_ops_require_default_alignment{ false }; // there are none
     static constexpr bool size_reports_usable_capacity          { true  };
+    // malloc's, also in a program that replaces the memory functions: this is a compile time constant.
+    static constexpr std::size_t usable_size_difference{ detail::malloc_usable_size_difference };
 
 private:
     [[ nodiscard ]] static pointer checked( void * const block )
