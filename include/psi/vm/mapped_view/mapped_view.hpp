@@ -59,7 +59,7 @@ public:
         std::uint64_t   const offset       = 0,
         std::size_t     const desired_size = 0
     ) : basic_mapped_view{ map( source_mapping, offset, desired_size ) } {}
-    basic_mapped_view( basic_mapped_view && other ) noexcept : span{ other } { static_cast<span &>( other ) = {}; }
+    basic_mapped_view( basic_mapped_view && other ) noexcept : span{ other } { take_extent( other ); static_cast<span &>( other ) = {}; }
     basic_mapped_view( basic_mapped_view const &  ) = delete;
    ~basic_mapped_view(                            ) noexcept { maybe_unmap(); }
 
@@ -67,13 +67,31 @@ public:
     {
         maybe_unmap();
         static_cast<span &>( *this ) = other;
+        take_extent( other );
         static_cast<span &>( other ) = {};
         return *this;
     }
 
+    //! Gives up the end of the view. What it showed there stays as it is in the
+    //! mapped object. Windows cannot cut a view short: what remains mapped past
+    //! the new end goes when the view is unmapped, and a private view that grows
+    //! again before that can still show its own writes there.
     void shrink( std::size_t target_size ) noexcept;
 
+    //! Adds the part of the mapping that follows, with its view_mapping_flags.
+    //! The view has to begin where the mapping begins. It can move.
     fallible_result<void> expand( std::size_t target_size, mapping & ) noexcept;
+#ifdef _WIN32
+    //! Grows a private (copy-on-write) view with private memory of its own,
+    //! committed into the address space reserved behind it, never mapping more
+    //! of the object it views. What is still mapped after a shrink is used first.
+    //! Returns false (the view unchanged) where the reserve is too small.
+    [[ nodiscard ]] bool expand_privately( std::size_t target_size ) noexcept;
+
+    //! Takes over a view mapped at the head of a placeholder reservation, the
+    //! rest of which (trailing_placeholder_size bytes) it keeps for growth.
+    static basic_mapped_view adopt( span view, std::size_t trailing_placeholder_size ) noexcept;
+#endif
 
     explicit operator bool() const noexcept { return !this->empty(); }
 
@@ -83,8 +101,13 @@ public:
         static_cast<span &>( *this ) = {};
     }
 
+    //! Hands over what is mapped. Address space reserved behind it is freed.
     span release() noexcept
     {
+#   ifdef _WIN32
+        free_behind( extent_ );
+        extent_ = 0;
+#   endif
         span as_span{ *this };
         static_cast<span &>( *this ) = {};
         return as_span;
@@ -128,8 +151,29 @@ private:
     friend class  err::result_or_error<basic_mapped_view, error_t>;
     friend struct std::is_constructible<basic_mapped_view, span &&>;
     friend struct std::is_constructible<basic_mapped_view, span const &>;
-    basic_mapped_view( span const & mapped_range                            ) noexcept : span{ mapped_range   } {}
-    basic_mapped_view( value_type * const p_begin, value_type * const p_end ) noexcept : span{ p_begin, p_end } {}
+    basic_mapped_view( span const & mapped_range                            ) noexcept : span{ mapped_range   } { set_extent( this->size() ); }
+    basic_mapped_view( value_type * const p_begin, value_type * const p_end ) noexcept : span{ p_begin, p_end } { set_extent( this->size() ); }
+
+#ifdef _WIN32
+    void set_extent ( std::size_t const   extent ) noexcept { extent_ = extent;                            }
+    void take_extent( basic_mapped_view & other  ) noexcept { extent_ = std::exchange( other.extent_, 0 ); }
+
+    // If the old_size bytes reached past the Windows view (or private memory)
+    // that this view ends in now: frees all that belongs to it behind that.
+    void free_behind( std::size_t old_size ) noexcept;
+
+    // How far the address space belongs to this view, from data() on: all that it
+    // has mapped, which is several Windows views when it grew in place, and what
+    // is reserved behind that to grow into. The system knows what is mapped where,
+    // but not which of the views that lie side by side are ours.
+    // It reaches into the last one of these, not always to its end: each of them
+    // is freed whole. So it can also be less than size(), after growth inside of
+    // the last one. With a reserve it is exact: it ends where the reserve does.
+    std::size_t extent_{ 0 };
+#else
+    static void set_extent ( std::size_t         ) noexcept {}
+    static void take_extent( basic_mapped_view & ) noexcept {}
+#endif
 
     // The emptiness test is materialised into a local before being handed to
     // __builtin_constant_p: applied straight to the call expression it never
@@ -269,157 +313,10 @@ private:
 using           reserving_mapped_view = reserving_basic_mapped_view<false>;
 using read_only_reserving_mapped_view = reserving_basic_mapped_view<true >;
 
-#ifdef _WIN32
-template <bool read_only>
-class [[ clang::trivial_abi ]] extendable_basic_mapped_view : public basic_mapped_view<read_only>
-{
-public:
-    using base       = basic_mapped_view<read_only>;
-    using error_t    = typename base::error_t;
-    using mapping_t  = typename base::mapping_t;
-    using span       = typename base::span;
-    using value_type = typename base::value_type;
-
-public:
-    constexpr extendable_basic_mapped_view() noexcept = default;
-    explicit extendable_basic_mapped_view
-    (
-        mapping_t     &       source_mapping,
-        std::uint64_t   const offset       = 0,
-        std::size_t     const desired_size = 0
-    ) : extendable_basic_mapped_view{ map( source_mapping, offset, desired_size ) } {}
-
-    extendable_basic_mapped_view( extendable_basic_mapped_view && other ) noexcept : base{}
-    {
-        static_cast<span &>( *this ) = static_cast<span const &>( other );
-        static_cast<span &>( other ) = {};
-        trailing_placeholder_size_ = std::exchange( other.trailing_placeholder_size_, 0 );
-    }
-
-    extendable_basic_mapped_view( extendable_basic_mapped_view const & ) = delete;
-
-   ~extendable_basic_mapped_view() noexcept
-    {
-        maybe_unmap();
-        static_cast<span &>( *this ) = {};
-    }
-
-    extendable_basic_mapped_view & operator=( extendable_basic_mapped_view && other ) noexcept
-    {
-        maybe_unmap();
-        static_cast<span &>( *this ) = static_cast<span const &>( other );
-        static_cast<span &>( other ) = {};
-        trailing_placeholder_size_ = std::exchange( other.trailing_placeholder_size_, 0 );
-        return *this;
-    }
-
-    void unmap() noexcept
-    {
-        do_unmap();
-        static_cast<span &>( *this ) = {};
-    }
-
-    span release() noexcept
-    {
-        span as_span{ *this };
-        static_cast<span &>( *this ) = {};
-        trailing_placeholder_size_ = 0;
-        return as_span;
-    }
-
-    void shrink( std::size_t const target_size ) noexcept { base::shrink( target_size ); }
-
-    fallible_result<void> expand( std::size_t target_size, mapping & source_mapping ) noexcept;
-
-    //! Grows a private (copy-on-write) view with private memory of its own,
-    //! committed into its trailing placeholder, never mapping more of the
-    //! object it views. Returns false (the view unchanged) where the
-    //! placeholder is too small.
-    [[ nodiscard ]] bool expand_privately( std::size_t target_size ) noexcept;
-
-    explicit operator bool() const noexcept { return !this->empty(); }
-
-    void swap( extendable_basic_mapped_view & other ) noexcept
-    {
-        std::swap( *this, other );
-    }
-
-public: // Factory methods.
-    static err::fallible_result<extendable_basic_mapped_view, error_t>
-    map
-    (
-        mapping       &       source_mapping,
-        std::uint64_t   const offset       = 0,
-        std::size_t     const desired_size = 0
-    ) noexcept
-    {
-        return map( source_mapping, source_mapping.view_mapping_flags, offset, desired_size );
-    }
-
-    static err::fallible_result<extendable_basic_mapped_view, error_t>
-    map
-    (
-        mapping        &       source_mapping,
-        flags::viewing   const flags,
-        std::uint64_t    const offset       = 0,
-        std::size_t      const desired_size = 0
-    ) noexcept
-    {
-        auto base_view{ base::map( source_mapping, flags, offset, desired_size )() };
-        if ( !base_view ) [[ unlikely ]]
-            return base_view.error();
-
-        extendable_basic_mapped_view view;
-        static_cast<span &>( view ) = static_cast<span const &>( *base_view );
-        static_cast<span &>( *base_view ) = {};
-        return view;
-    }
-
-    static auto map( mapping && source_mapping, auto const... args ) noexcept
-    {
-        return map( source_mapping, args... );
-    }
-
-    //! Takes over a view mapped at the head of a placeholder reservation, the
-    //! rest of which (trailing_placeholder_size bytes) it keeps for growth.
-    static extendable_basic_mapped_view adopt( span const view, std::size_t const trailing_placeholder_size ) noexcept
-    {
-        extendable_basic_mapped_view result;
-        static_cast<span &>( result ) = view;
-        result.trailing_placeholder_size_ = trailing_placeholder_size;
-        return result;
-    }
-
-private:
-    // The emptiness test is materialised into a local before being handed to
-    // __builtin_constant_p: applied straight to the call expression it never
-    // fires, whereas a plain value gives llvm.is.constant a single thing to
-    // resolve once inlining has exposed the moved-from store. Where the view is
-    // provably empty the unmap folds away entirely; otherwise nothing is
-    // emitted and the out-of-line do_unmap() runs as before.
-    void maybe_unmap() noexcept
-    {
-#   if __has_builtin( __builtin_constant_p )
-        auto const is_empty{ this->empty() };
-        if ( __builtin_constant_p( is_empty ) && is_empty )
-            return;
-#   endif
-        do_unmap();
-    }
-
-    void do_unmap() noexcept;
-
-private:
-    std::size_t trailing_placeholder_size_{ 0 };
-};
-
-using extendable_mapped_view = extendable_basic_mapped_view<false>;
-#else
 template <bool read_only>
 using extendable_basic_mapped_view = basic_mapped_view<read_only>;
 
 using extendable_mapped_view = mapped_view;
-#endif
 
 //------------------------------------------------------------------------------
 } // namespace vm::psi

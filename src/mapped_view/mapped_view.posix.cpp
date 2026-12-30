@@ -140,8 +140,6 @@ void unmap( mapped_span const view )
     }
 }
 
-void unmap_partial( mapped_span const range ) noexcept { unmap( range ); }
-
 void discard( mapped_span const range ) noexcept
 {
     BOOST_VERIFY( ::madvise( range.data(), range.size(), MADV_DONTNEED ) == 0 );

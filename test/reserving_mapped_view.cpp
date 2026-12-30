@@ -10,12 +10,20 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <span>
+#include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#   include <windows.h>
+#else
+#   include <sys/mman.h>
+#endif
 //------------------------------------------------------------------------------
 namespace psi::vm
 {
@@ -29,7 +37,7 @@ namespace
         ~test_file() noexcept { std::error_code ec; std::filesystem::remove( name, ec ); }
     };
 
-    mapping make_rw_mapping( char const * const file_name, std::size_t const file_size )
+    mapping make_mapping( char const * const file_name, std::size_t const file_size, flags::access_privileges::object const access )
     {
         auto file{ create_file( file_name, create_rw_file_flags( flags::named_object_construction_policy::open_or_create ) ) };
         EXPECT_TRUE( set_size( file, file_size )() );
@@ -37,11 +45,89 @@ namespace
         return create_mapping
         (
             std::move( file ),
-            ap::object{ ap::readwrite },
+            access,
             ap::child_process::does_not_inherit,
             flags::mapping::share_mode::shared,
             file_size
         );
+    }
+
+    mapping make_rw_mapping       ( char const * const file_name, std::size_t const file_size ) { return make_mapping( file_name, file_size, { flags::access_privileges::readwrite } ); }
+    mapping make_read_only_mapping( char const * const file_name, std::size_t const file_size ) { return make_mapping( file_name, file_size, { flags::access_privileges::read      } ); }
+
+    bool is_mapped( std::byte * const page_begin ) noexcept
+    {
+#   ifdef _WIN32
+        MEMORY_BASIC_INFORMATION info;
+        return ::VirtualQuery( page_begin, &info, sizeof( info ) ) && ( info.State != MEM_FREE );
+#   else
+        return ::msync( page_begin, commit_granularity, MS_ASYNC ) == 0;
+#   endif
+    }
+
+    bool is_mapped_whole( std::span<std::byte const> const view ) noexcept
+    {
+        for ( std::size_t offset{ 0 }; offset < view.size(); offset += commit_granularity )
+            if ( !is_mapped( const_cast<std::byte *>( view.data() ) + offset ) )
+                return false;
+        return true;
+    }
+
+    bool holds_only( std::span<std::byte const> const bytes, std::byte const value ) noexcept
+    {
+        return std::ranges::all_of( bytes, [ = ]( std::byte const byte ) { return byte == value; } );
+    }
+
+    // What a view of three allocation granules consists of on Windows. (On other
+    // systems all of them are one range of pages.)
+    enum struct layout
+    {
+        one_view,
+        one_view_and_reserve, // with reserved address space behind it
+        two_views_and_reserve // the second one begins at the third granule
+    };
+    layout constexpr layouts[]{ layout::one_view, layout::one_view_and_reserve, layout::two_views_and_reserve };
+
+    std::size_t constexpr granule       { reserve_granularity };
+    std::size_t constexpr three_granules{ 3 * granule };
+
+    std::byte constexpr stored{ 0x5a };
+
+    // what goes when such a view is unmapped, with the first granule of the reserve
+    std::size_t extent( [[ maybe_unused ]] layout const which ) noexcept
+    {
+#   ifdef _WIN32
+        if ( which != layout::one_view )
+            return 4 * granule;
+#   endif
+        return three_granules;
+    }
+
+    extendable_mapped_view make_view( mapping & source, layout const wanted )
+    {
+        if ( wanted == layout::one_view )
+            return extendable_mapped_view{ source, 0, three_granules };
+
+        extendable_mapped_view view{ source, 0, granule };
+#   ifdef _WIN32
+        // With no room to grow in place the view moves to a place with as much
+        // address space again reserved behind it.
+        auto * const blocker{ ::VirtualAlloc( view.data() + granule, granule, MEM_RESERVE, PAGE_NOACCESS ) };
+#   endif
+        if ( wanted == layout::two_views_and_reserve )
+            EXPECT_TRUE( view.expand( 2 * granule, source )() );
+        EXPECT_TRUE( view.expand( three_granules, source )() );
+#   ifdef _WIN32
+        EXPECT_TRUE( !blocker || ::VirtualFree( blocker, 0, MEM_RELEASE ) );
+
+        MEMORY_BASIC_INFORMATION last;
+        EXPECT_TRUE( ::VirtualQuery( view.data() + 2 * granule, &last, sizeof( last ) ) );
+        EXPECT_EQ  ( last.AllocationBase, view.data() + ( ( wanted == layout::two_views_and_reserve ) ? 2 * granule : 0 ) );
+        MEMORY_BASIC_INFORMATION behind;
+        EXPECT_TRUE( ::VirtualQuery( view.data() + three_granules, &behind, sizeof( behind ) ) );
+        EXPECT_EQ  ( behind.State, static_cast<DWORD>( MEM_RESERVE ) );
+#   endif
+        return view;
     }
 } // anonymous namespace
 
@@ -156,6 +242,261 @@ TEST( reserving_mapped_view, exhaustion_is_a_clean_failure )
     ASSERT_TRUE( view->expand( reservation, mapping )() );
     ASSERT_EQ( view->data(), base );
 }
+
+// The end that a view gives up belongs to the file: other views, and whoever
+// opens the file later, still see what was stored there.
+TEST( mapped_view, shrinking_leaves_the_file_as_it_is )
+{
+    auto        constexpr file_name{ "shrunk_view.bin" };
+    std::size_t constexpr size     { 4 * granule };
+    test_file cleanup{ file_name };
+    for ( std::size_t const target : { std::size_t{ 0 }, std::size_t{ 1 }, granule, granule + 1, 3 * granule } )
+    {
+        {
+            auto mapping{ make_rw_mapping( file_name, size ) };
+            ASSERT_TRUE( mapping );
+            auto view { mapped_view::map( mapping, 0, size )() };
+            auto other{ mapped_view::map( mapping, 0, size )() };
+            ASSERT_TRUE( view  );
+            ASSERT_TRUE( other );
+            std::memset( view->data(), std::to_integer<int>( stored ), size );
+
+            view->shrink( target );
+            EXPECT_EQ  ( view->size(), target );
+            EXPECT_TRUE( holds_only( *view , stored ) ) << target;
+            EXPECT_TRUE( holds_only( *other, stored ) ) << target;
+        }
+        auto       mapping { make_rw_mapping( file_name, size ) };
+        auto const reopened{ mapped_view::map( mapping, 0, size )() };
+        ASSERT_TRUE( reopened );
+        EXPECT_TRUE( holds_only( *reopened, stored ) ) << target;
+    }
+}
+
+#ifdef _WIN32 // (elsewhere each view of a mapping without a file has memory of its own)
+TEST( mapped_view, shrinking_leaves_shared_memory_as_it_is )
+{
+    using ap = flags::access_privileges;
+    std::size_t constexpr size{ 2 * reserve_granularity };
+    auto mapping{ create_mapping( file_handle{}, ap::object{ ap::readwrite }, ap::child_process::does_not_inherit, flags::mapping::share_mode::shared, size ) };
+    ASSERT_TRUE( mapping );
+    auto view { mapped_view::map( mapping, 0, size )() };
+    auto other{ mapped_view::map( mapping, 0, size )() };
+    ASSERT_TRUE( view  );
+    ASSERT_TRUE( other );
+    std::memset( view->data(), std::to_integer<int>( stored ), size );
+    view->shrink( 1 );
+    EXPECT_TRUE( holds_only( *other, stored ) );
+}
+#endif // _WIN32
+
+TEST( mapped_view, a_shrunk_view_unmaps_everything_it_mapped )
+{
+    auto constexpr file_name{ "shrunk_and_unmapped_view.bin" };
+    test_file cleanup{ file_name };
+    auto mapping{ make_rw_mapping( file_name, three_granules ) };
+    ASSERT_TRUE( mapping );
+    for ( auto const wanted : layouts )
+    for ( std::size_t const target : { std::size_t{ 0 }, std::size_t{ 1 }, granule, granule + 1, 2 * granule, 2 * granule + 1 } )
+    {
+        auto         view       { make_view( mapping, wanted ) };
+        auto * const begin      { view.data() };
+        auto   const mapped_size{ extent( wanted ) };
+        view.shrink( 2 * granule + 2 );
+        view.shrink( target );
+        view.unmap();
+        for ( std::size_t offset{ 0 }; offset < mapped_size; offset += granule )
+            EXPECT_FALSE( is_mapped( begin + offset ) ) << "layout " << std::to_underlying( wanted ) << ", target " << target << ", offset " << offset;
+    }
+}
+
+#ifdef _WIN32 // (elsewhere the system unmaps the range it is given and nothing else)
+// The address space that a shrunk view gives back can be taken by somebody else,
+// also for a view of the same file, which the system does not tell from ours.
+TEST( mapped_view, a_shrunk_view_leaves_alone_what_is_mapped_behind_it_later )
+{
+    auto constexpr file_name{ "shrunk_view_with_a_neighbour.bin" };
+    test_file cleanup{ file_name };
+    auto mapping{ make_rw_mapping( file_name, three_granules ) };
+    ASSERT_TRUE( mapping );
+    auto         view     { make_view( mapping, layout::two_views_and_reserve ) };
+    auto * const begin    { view.data() };
+    auto * const given_up { begin + 2 * granule };
+    view.shrink( 1 );
+    auto * const neighbour{ ::MapViewOfFileEx( mapping.get(), FILE_MAP_WRITE, 0, static_cast<DWORD>( 2 * granule ), granule, given_up ) };
+    ASSERT_EQ   ( neighbour, given_up );
+    view.unmap();
+    EXPECT_FALSE( is_mapped( begin    ) );
+    EXPECT_TRUE ( is_mapped( given_up ) );
+    EXPECT_TRUE ( ::UnmapViewOfFile( neighbour ) );
+}
+#endif // _WIN32
+
+#ifdef _WIN32 // (elsewhere nothing is reserved)
+TEST( mapped_view, a_released_view_keeps_no_reserved_address_space )
+{
+    auto constexpr file_name{ "released_view.bin" };
+    test_file cleanup{ file_name };
+    auto mapping{ make_rw_mapping( file_name, three_granules ) };
+    ASSERT_TRUE( mapping );
+    for ( auto const wanted : layouts )
+    {
+        auto       view    { make_view( mapping, wanted ) };
+        auto const released{ view.release() };
+        EXPECT_TRUE( view.empty() );
+        EXPECT_TRUE( is_mapped_whole( released ) );
+        if ( wanted != layout::one_view )
+            EXPECT_FALSE( is_mapped( released.data() + three_granules ) );
+        extendable_mapped_view::adopt( released, 0 ).unmap();
+        EXPECT_FALSE( is_mapped( released.data() ) );
+    }
+}
+#endif // _WIN32
+
+#ifdef _WIN32 // (only there a view is taken over)
+// The reserved address space begins where the Windows view ends, which can be far
+// behind the end of the part that is taken over.
+TEST( mapped_view, an_adopted_view_frees_all_that_is_mapped_and_the_reserve )
+{
+    auto constexpr file_name{ "adopted_view.bin" };
+    test_file cleanup{ file_name };
+    auto mapping{ make_rw_mapping( file_name, three_granules ) };
+    ASSERT_TRUE( mapping );
+    auto * const begin{ static_cast<std::byte *>( ::VirtualAlloc2( ::GetCurrentProcess(), nullptr, 4 * granule, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0 ) ) };
+    ASSERT_TRUE( begin );
+    ASSERT_TRUE( ::VirtualFree( begin, three_granules, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER ) );
+    ASSERT_EQ  ( ::MapViewOfFile3( mapping.get(), ::GetCurrentProcess(), begin, 0, three_granules, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0 ), begin );
+    extendable_mapped_view::adopt( { begin, 1 }, granule ).unmap();
+    for ( std::size_t offset{ 0 }; offset < 4 * granule; offset += granule )
+        EXPECT_FALSE( is_mapped( begin + offset ) ) << offset;
+}
+#endif // _WIN32
+
+// On Windows the view that was cut short is still in the place to grow into.
+TEST( mapped_view, a_shrunk_view_grows_again )
+{
+    auto constexpr file_name{ "shrunk_and_grown_view.bin" };
+    test_file cleanup{ file_name };
+    auto mapping{ make_rw_mapping( file_name, three_granules ) };
+    ASSERT_TRUE( mapping );
+    for ( auto const wanted : layouts )
+    for ( std::size_t const target : { std::size_t{ 1 }, granule, granule + 1, 2 * granule, 2 * granule + 1 } )
+    {
+        auto view{ make_view( mapping, wanted ) };
+        std::memset( view.data(), std::to_integer<int>( stored ), three_granules );
+        auto * const old_begin{ view.data() };
+        auto   const old_size { extent( wanted ) };
+        view.shrink( target );
+        for ( auto const grown : { std::min( target + granule, three_granules ), three_granules } )
+        {
+            ASSERT_TRUE( view.expand( grown, mapping )() ) << "layout " << std::to_underlying( wanted ) << ", target " << target;
+            ASSERT_EQ  ( view.size(), grown );
+            EXPECT_TRUE( holds_only( view, stored ) ) << "layout " << std::to_underlying( wanted ) << ", target " << target << ", grown " << grown;
+        }
+        auto * const new_begin{ view.data() };
+        view.unmap();
+        for ( std::size_t offset{ 0 }; offset < old_size; offset += granule )
+            EXPECT_FALSE( is_mapped( old_begin + offset ) ) << "layout " << std::to_underlying( wanted ) << ", target " << target << ", offset " << offset;
+        for ( std::size_t offset{ 0 }; offset < three_granules; offset += granule )
+            EXPECT_FALSE( is_mapped( new_begin + offset ) ) << "layout " << std::to_underlying( wanted ) << ", target " << target << ", offset " << offset;
+    }
+}
+
+#ifdef _WIN32 // (only there a view grows with private memory)
+TEST( mapped_view, a_shrunk_private_view_grows_with_memory_of_its_own )
+{
+    auto constexpr file_name{ "shrunk_private_view.bin" };
+    test_file cleanup{ file_name };
+    auto mapping{ make_rw_mapping( file_name, three_granules ) };
+    ASSERT_TRUE( mapping );
+    mapping.view_mapping_flags.page_protection = PAGE_WRITECOPY;
+    auto         view { make_view( mapping, layout::one_view_and_reserve ) };
+    auto * const begin{ view.data() };
+    view.shrink( 1 );
+    EXPECT_TRUE( view.expand_privately( 2 * granule ) ) << "as far as it is still mapped";
+    EXPECT_TRUE( view.expand_privately( 4 * granule ) ) << "into the reserve";
+    EXPECT_EQ  ( view.data(), begin );
+    std::memset( view.data(), std::to_integer<int>( stored ), 4 * granule );
+    EXPECT_FALSE( view.expand_privately( 7 * granule ) ) << "past the reserve";
+    EXPECT_EQ   ( view.size(), 4 * granule );
+    view.unmap();
+    for ( std::size_t offset{ 0 }; offset < 6 * granule; offset += granule )
+        EXPECT_FALSE( is_mapped( begin + offset ) ) << offset;
+}
+#endif // _WIN32
+
+// Windows maps a view that cannot be written in whole pages, not in whole
+// allocation granules: what follows its last page is not mapped yet.
+TEST( read_only_view_growth, every_byte_of_the_grown_view_can_be_read )
+{
+    auto        constexpr file_name{ "grown_read_only_view.bin" };
+    std::size_t constexpr size     { three_granules };
+    test_file cleanup{ file_name };
+    {
+        auto mapping{ make_rw_mapping( file_name, size ) };
+        auto view   { mapped_view::map( mapping, 0, size )() };
+        ASSERT_TRUE( view );
+        for ( std::size_t page_begin{ 0 }; page_begin < size; page_begin += commit_granularity )
+            std::memset( view->data() + page_begin, static_cast<int>( page_begin / commit_granularity + 1 ), commit_granularity );
+    }
+    auto mapping{ make_read_only_mapping( file_name, size ) };
+    ASSERT_TRUE( mapping );
+    auto const holds_the_file
+    {
+        []( std::span<std::byte const> const bytes )
+        {
+            for ( std::size_t i{ 0 }; i < bytes.size(); ++i )
+                if ( bytes[ i ] != static_cast<std::byte>( i / commit_granularity + 1 ) )
+                    return false;
+            return true;
+        }
+    };
+    std::size_t constexpr page{ commit_granularity };
+    for ( auto const first : { std::size_t{ 1 }, page, granule, granule + page } )
+    for ( auto const grown : { first, first + 1, first + page, granule, granule + 1, 2 * granule + page, size } )
+    {
+        if ( grown < first )
+            continue;
+        SCOPED_TRACE( testing::Message{} << "from " << first << " to " << grown );
+        read_only_mapped_view view{ mapping, 0, first };
+        ASSERT_TRUE( view.expand( grown, mapping )() );
+        ASSERT_EQ  ( view.size(), grown );
+        ASSERT_TRUE( is_mapped_whole( view ) );
+        EXPECT_TRUE( holds_the_file( view ) );
+
+        // It shrinks and grows as every other view does.
+        view.shrink( 1 );
+        ASSERT_TRUE( view.expand( size, mapping )() );
+        ASSERT_TRUE( is_mapped_whole( view ) );
+        EXPECT_TRUE( holds_the_file( view ) );
+        view.shrink( first );
+        auto const * const begin{ view.data() };
+        view.unmap();
+        for ( std::size_t offset{ 0 }; offset < size; offset += granule )
+            EXPECT_FALSE( is_mapped( const_cast<std::byte *>( begin ) + offset ) ) << offset;
+    }
+}
+
+#ifdef _WIN32 // (elsewhere a view can be longer than the file)
+TEST( read_only_view_growth, past_the_end_of_the_mapped_object_is_an_error )
+{
+    auto constexpr file_name{ "read_only_view_past_the_end.bin" };
+    test_file cleanup{ file_name };
+    for ( auto const size : { std::size_t{ commit_granularity }, granule, granule + 1 } )
+    for ( auto const grown : { size + commit_granularity, size + granule } )
+    {
+        SCOPED_TRACE( testing::Message{} << "from " << size << " to " << grown );
+        auto mapping{ make_read_only_mapping( file_name, size ) };
+        ASSERT_TRUE( mapping );
+        read_only_mapped_view view{ mapping, 0, size };
+        auto const * const begin{ view.data() };
+        EXPECT_FALSE( view.expand( grown, mapping )() );
+        EXPECT_EQ   ( view.data(), begin );
+        EXPECT_EQ   ( view.size(), size  );
+        EXPECT_TRUE ( holds_only( view, std::byte{ 0 } ) );
+    }
+}
+#endif // _WIN32
 
 #if defined( __linux__ ) && !defined( __ANDROID__ )
 // A plain (non-reserving) file view of at least a PMD span (2 MiB with 4 KiB
@@ -302,8 +643,6 @@ TEST( mapped_view, observer_sees_a_protected_view_grow_and_end )
 TEST( mapped_view, observer_sees_the_pages_a_shrunk_view_loses_and_gets_back )
 {
     using ap = flags::access_privileges;
-    // (all in one Windows allocation granule: a view that was cut shorter than
-    // that cannot be unmapped there)
     auto mapping
     {
         create_mapping

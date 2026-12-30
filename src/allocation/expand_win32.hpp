@@ -48,6 +48,36 @@ inline MEMORY_BASIC_INFORMATION query_vm( void const * const address ) noexcept
     return mbi;
 }
 
+/// The whole view or allocation that the address is in, however many runs of
+/// differently protected pages it holds.
+[[ nodiscard ]]
+inline WIN32_MEMORY_REGION_INFORMATION mem_info( void const * const address ) noexcept
+{
+    WIN32_MEMORY_REGION_INFORMATION info;
+    BOOST_VERIFY( nt::NtQueryVirtualMemory
+    (
+        nt::current_process,
+        const_cast<void *>( address ),
+        nt::MemoryRegionInformation,
+        &info, sizeof( info ), nullptr
+    ) == nt::STATUS_SUCCESS );
+    return info;
+}
+
+/// How much is mapped from the address on, for a view of size bytes: up to the
+/// end of the Windows view (or allocation) that it ends in. That is at least the
+/// page it ends in, and can be more: a view that can be written is mapped in
+/// whole allocation granules, one that cannot in whole pages, and one that was
+/// shrunk keeps what Windows cannot unmap.
+[[ nodiscard ]]
+inline std::size_t mapped_extent( std::byte const * const address, std::size_t const size ) noexcept
+{
+    if ( !size ) // nothing is mapped (any more)
+        return 0;
+    auto const last{ mem_info( address + size - 1 ) };
+    return static_cast<std::size_t>( static_cast<std::byte const *>( last.AllocationBase ) + last.RegionSize - address );
+}
+
 /// Calls `apply( address, size )`, a system call that returns whether it
 /// succeeded, for a range that may consist of several adjacent views.
 ///
@@ -256,8 +286,6 @@ inline bool try_placeholder_expand(
 /// into an explicitly tracked trailing placeholder. Uses
 /// NtMapViewOfSectionEx(MEM_REPLACE_PLACEHOLDER).
 /// Returns true on success (the section view now covers [address, address+target_size)).
-/// The tracked placeholder size is decremented by additional_size; remaining
-/// bytes are returned via remaining_placeholder_size.
 [[ nodiscard ]] PSI_COLD
 inline bool try_placeholder_section_expand(
     HANDLE        const section_handle,
@@ -265,8 +293,7 @@ inline bool try_placeholder_section_expand(
     std::size_t   const current_size,
     std::size_t   const additional_size,
     std::size_t   const trailing_placeholder_size,
-    ULONG         const page_protection,
-    std::size_t * const remaining_placeholder_size = nullptr
+    ULONG         const page_protection
 ) noexcept
 {
     if ( trailing_placeholder_size < additional_size )
@@ -320,9 +347,6 @@ inline bool try_placeholder_section_expand(
             BOOST_VERIFY( coalesce_placeholders( adj, trailing_placeholder_size ) );
         return false;
     }
-
-    if ( remaining_placeholder_size )
-        *remaining_placeholder_size = trailing_placeholder_size - additional_size;
 
     return true;
 }
