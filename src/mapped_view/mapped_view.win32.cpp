@@ -28,6 +28,7 @@
 #ifndef NDEBUG
 #include <cstdio> // for fputs
 #endif
+#include <algorithm> // min
 
 #pragma comment( lib, "onecore.lib" ) // for MapViewOfFile2
 //------------------------------------------------------------------------------
@@ -215,8 +216,26 @@ void discard( mapped_span const range ) noexcept
     // https://devblogs.microsoft.com/oldnewthing/20170113-00/?p=95185
     // https://chromium.googlesource.com/chromium/src.git/+/refs/heads/main/docs/memory/key_concepts.md https://issues.chromium.org/issues/40522456
     // VirtualFree (wrapped by decommit) does not work for mapped views (only for VirtualAlloced memory)
-    // DiscardVirtualMemory() returns a DWORD *error code*, not a BOOL - ERROR_SUCCESS (0) on success.
-    BOOST_VERIFY( ::DiscardVirtualMemory( range.data(), range.size() ) == ERROR_SUCCESS );
+    // DiscardVirtualMemory() is for private memory only. In a view it zeroes the
+    // bytes of the mapped object itself, also those of a file (for which it then
+    // returns ERROR_USER_MAPPED_FILE). A view's pages are only taken out of the
+    // working set, as MADV_DONTNEED does with those of a shared mapping.
+    // Memory that grew in place is a chain of views and private allocations, and
+    // each call takes only one of them. It takes whole pages, as madvise() does.
+    auto * address  { range.data() };
+    auto   remaining{ align_up( range.size(), commit_granularity ) };
+    while ( remaining )
+    {
+        auto const info{ detail::query_vm( address ) }; // (never more than one of them, see for_each_view())
+        auto const size{ std::min<std::size_t>( remaining, info.RegionSize ) };
+        if ( info.Type == MEM_PRIVATE )
+            // returns a DWORD *error code*, not a BOOL - ERROR_SUCCESS (0) on success.
+            BOOST_VERIFY( ::DiscardVirtualMemory( address, size ) == ERROR_SUCCESS );
+        else
+            (void)::VirtualUnlock( address, size ); // fails with ERROR_NOT_LOCKED for pages that are not locked, having done its job
+        address   += size;
+        remaining -= size;
+    }
 }
 
 namespace

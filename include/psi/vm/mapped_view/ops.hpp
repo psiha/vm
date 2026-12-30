@@ -150,6 +150,10 @@ fallible_result<void> flush_blocking( mapped_span range ) noexcept;
 void flush_async   ( mapped_span range ) noexcept;
 
 // these below ought to go/get special versions in allocation.hpp
+// Says that the pages are not needed for now. The range has to begin at a page
+// boundary, and the page that it ends in counts whole. Private memory loses its
+// contents. A shared view shows what it did: they belong to the mapped
+// object. A private (copy-on-write) view can lose its own writes.
 void discard( mapped_span range ) noexcept;
 
 // TODO prefetch/WILL_NEED
