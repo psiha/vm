@@ -90,6 +90,56 @@ TEST( dynamic_bitset, one_bit_at_a_time )
     }
 }
 
+TEST( dynamic_bitset, filled_from_whole_words )
+{
+    auto constexpr ones{ ~word_t{ 0 } };
+    for ( auto const bits : sizes )
+    {
+        std::vector<word_t> words( set_t::words_for( bits ) );
+        std::mt19937_64 rng{ bits };
+        for ( auto & word : words )
+            word = static_cast<word_t>( rng() );
+
+        set_t expected( bits );
+        for ( pos_t i{ 0 }; i < bits; ++i )
+        {
+            if ( ( words[ i / word_bits ] >> ( i % word_bits ) ) & 1 )
+                expected.set( i );
+        }
+
+        // all at once, over what was there before, in the same memory
+        set_t set( bits, true );
+        auto const * const memory{ set.words().data() };
+        set.from_block_range( words );
+        EXPECT_EQ( set, expected ) << bits;
+        EXPECT_EQ( set.size(), bits );
+        EXPECT_EQ( set.words().data(), memory );
+        EXPECT_EQ( unused_bits( set ), 0U );
+
+        // a word at a time, the last one first
+        set_t piecewise( bits );
+        for ( auto i{ static_cast<pos_t>( words.size() ) }; i-- != 0; )
+            piecewise.from_block_range( { &words[ i ], 1 }, i );
+        EXPECT_EQ( piecewise, expected ) << bits;
+    }
+
+    // the words around those given stay, unused bits of the source do not get in
+    set_t set( 2 * word_bits + 3, true );
+    word_t const zero{ 0 };
+    set.from_block_range( { &zero, 1 }, 1 );
+    EXPECT_EQ( set.words()[ 0 ], ones );
+    EXPECT_EQ( set.words()[ 1 ], 0U   );
+    EXPECT_EQ( set.words()[ 2 ], 7U   );
+    set.from_block_range( { &ones, 1 }, 2 );
+    EXPECT_EQ( set.words()[ 2 ], 7U );
+    set.from_block_range( {}, 3 );
+    EXPECT_EQ( set.count(), word_bits + 3 );
+
+    set_t empty;
+    empty.from_block_range( {} );
+    EXPECT_EQ( empty, set_t{} );
+}
+
 TEST( dynamic_bitset, resize_keeps_the_bits_below_and_adds_clear_ones )
 {
     for ( auto const from : sizes )

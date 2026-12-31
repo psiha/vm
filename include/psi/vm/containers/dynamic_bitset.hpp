@@ -9,6 +9,7 @@
 ///     dynamic_bitset seen( ids );               // `ids` clear bits
 ///     if ( !seen.test_and_set( id ) ) { ... }   // the first time `id` comes
 ///     for ( auto const id : seen.set_bits() ) { ... }
+///     seen.from_block_range( words ); // fills the set a word at a time
 ///
 /// `words()` shows the storage, for whoever works on whole words (popcounts per
 /// word, vector instructions, serialization), which boost::dynamic_bitset does
@@ -197,6 +198,14 @@ public:
     void reset( size_type const position ) noexcept { word_of( position ) &= ~bit( position ); }
     /// Clears every bit, the size stays.
     void reset() noexcept;
+
+    /// Overwrites whole words: word `first_word + i` of the set becomes
+    /// `words[ i ]`, the others and the size stay. As with
+    /// boost::from_block_range the words must fit in the set. Bits of the last
+    /// word past size() are cleared. A set can so be filled a part at a time,
+    /// with no buffer for all of its words. `words` must not be a part of this
+    /// set's own.
+    void from_block_range( std::span<word_t const> words, size_type first_word = 0 ) noexcept;
 
     // (test() is not gnu::pure: the optimizer could then move the call ahead of
     // the caller's own check of the position)

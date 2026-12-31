@@ -65,6 +65,13 @@ void dynamic_bitset::resize( size_type const bits ) PSI_NOEXCEPT_EXCEPT_BADALLOC
 
 void dynamic_bitset::reset() noexcept { std::fill_n( p_words_, words_for( size_ ), word_t{ 0 } ); }
 
+void dynamic_bitset::from_block_range( std::span<word_t const> const words, size_type const first_word ) noexcept
+{
+    BOOST_ASSERT_MSG( first_word <= words_for( size_ ) && words.size() <= words_for( size_ ) - first_word, "Words past the end of the set" );
+    std::ranges::copy( words, p_words_ + first_word );
+    clear_unused_bits();
+}
+
 dynamic_bitset::size_type dynamic_bitset::count() const noexcept
 {
     size_type set{ 0 };
